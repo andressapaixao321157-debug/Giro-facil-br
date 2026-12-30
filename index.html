@@ -2338,6 +2338,19 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
   }
   $("ownerVoiceStart").onclick=()=>{startOwnerVoiceConversation();};
   $("ownerVoiceStop").onclick=stopOwnerVoiceConversation;
+  // Atalhos do painel do proprietário: cada toque leva à seção correspondente.
+  document.querySelectorAll(".owner-shortcuts a[href^=\"#\"]").forEach(link=>{
+    link.addEventListener("click",event=>{
+      const targetId=decodeURIComponent(link.getAttribute("href").slice(1));
+      const target=document.getElementById(targetId);
+      if(!target)return;
+      event.preventDefault();
+      target.scrollIntoView({behavior:"smooth",block:"start"});
+      history.replaceState(null,"","#"+encodeURIComponent(targetId));
+      target.setAttribute("tabindex","-1");
+      target.focus({preventScroll:true});
+    });
+  });
   $("adminRefresh").onclick=loadAdminDashboard;
   $("ownerAgentRefresh").onclick=loadOwnerAgentControlCenter;
   $("partnerOpen").onclick=async()=>{

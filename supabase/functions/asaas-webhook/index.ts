@@ -126,7 +126,7 @@ Deno.serve(async (req) => {
         if (subscriptionOrder.kind === "store") {
           const { error: partnerBillingUpdateError } = await admin.from("partner_accounts").update({
             asaas_subscription_id: subscription.id, billing_status: "aguardando_pagamento",
-            billing_type: "PIX",
+            billing_type: subscription.billingType || null,
           }).eq("user_id", subscriptionOrder.user_id);
           if (partnerBillingUpdateError) throw partnerBillingUpdateError;
         }

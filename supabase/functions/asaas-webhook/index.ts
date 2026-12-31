@@ -129,7 +129,7 @@ Deno.serve(async (req) => {
           updated_at: new Date().toISOString(),
         }).eq("id", subscriptionOrder.id);
         if (subscriptionUpdateError) throw subscriptionUpdateError;
-        if (subscriptionOrder.kind === "store") {
+        if (subscriptionOrder.kind === "store" && subscriptionOrder.plan_code === "loja_fundador") {
           const { error: partnerBillingUpdateError } = await admin.from("partner_accounts").update({
             asaas_subscription_id: subscription.id, billing_status: "aguardando_pagamento",
             billing_type: subscription.billingType || subscriptionOrder.billing_type || null,
@@ -276,7 +276,11 @@ Deno.serve(async (req) => {
                 const starts = founderPlan.starts_at ? new Date(founderPlan.starts_at) : now;
                 const renewalBase = currentEnd && currentEnd > now ? currentEnd : now;
                 const ends = new Date(renewalBase);
+                const originalDay = ends.getUTCDate();
+                ends.setUTCDate(1);
                 ends.setUTCMonth(ends.getUTCMonth() + 1);
+                const lastDayOfMonth = new Date(Date.UTC(ends.getUTCFullYear(), ends.getUTCMonth() + 1, 0)).getUTCDate();
+                ends.setUTCDate(Math.min(originalDay, lastDayOfMonth));
                 const { error: founderPlanUpdateError } = await admin.from("store_plans").update({
                   status: "active", starts_at: starts.toISOString(), ends_at: ends.toISOString(),
                 }).eq("id", founderPlan.id);
@@ -286,7 +290,14 @@ Deno.serve(async (req) => {
             let nextDue = null;
             if (payment.dueDate) {
               const date = new Date(String(payment.dueDate) + "T00:00:00.000Z");
-              if (!Number.isNaN(date.getTime())) { date.setUTCMonth(date.getUTCMonth() + 1); nextDue = date.toISOString().slice(0,10); }
+              if (!Number.isNaN(date.getTime())) {
+                const originalDay = date.getUTCDate();
+                date.setUTCDate(1);
+                date.setUTCMonth(date.getUTCMonth() + 1);
+                const lastDayOfMonth = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+                date.setUTCDate(Math.min(originalDay, lastDayOfMonth));
+                nextDue = date.toISOString().slice(0,10);
+              }
             }
             const { error: partnerPaidError } = await admin.from("partner_accounts").update({
               billing_status: "em_dia", billing_last_paid_at: paidAt,

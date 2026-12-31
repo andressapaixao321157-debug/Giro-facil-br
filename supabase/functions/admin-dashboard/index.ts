@@ -535,7 +535,7 @@ Deno.serve(async (req) => {
       return reply({ success: true, listing });
     }
 
-    const [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts] = await Promise.all([
+    const [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts, partnerBillingAccounts, founderPayments] = await Promise.all([
       admin.from("perfis").select("id", { count: "exact", head: true }),
       admin.from("anuncios").select("id", { count: "exact", head: true }),
       admin.from("anuncios").select("id", { count: "exact", head: true }).eq("status", "pendente"),
@@ -548,8 +548,10 @@ Deno.serve(async (req) => {
       admin.from("acquisition_events").select("event_name,region_state,source,created_at").order("created_at", { ascending: false }).limit(1000),
       admin.from("partner_applications").select("id,user_id,business_name,business_type,contact_name,phone,city,state,status,created_at,reviewed_at,founder_campaign_code,founder_number").eq("founder_campaign_code", "fundadores-500").order("created_at", { ascending: false }).limit(500),
       admin.from("partner_accounts").select("user_id", { count: "exact", head: true }).eq("status", "ativo"),
+      admin.from("partner_accounts").select("user_id,billing_status,billing_type,asaas_subscription_id,billing_next_due_date,billing_last_paid_at,billing_payment_url").limit(500),
+      admin.from("founder_partner_payments").select("id,user_id,order_id,amount,billing_type,status,due_date,paid_at,invoice_url,created_at").order("created_at", { ascending: false }).limit(500),
     ]);
-    const queryError = [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts].find(x => x.error);
+    const queryError = [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts, partnerBillingAccounts, founderPayments].find(x => x.error);
     if (queryError?.error) throw new Error("Não foi possível carregar todos os dados administrativos: " + queryError.error.message);
     const listingOwnerIds = [...new Set((latestAds.data || []).map((row: any) => row.usuario_id).filter(Boolean))];
     const { data: listingOwners, error: listingOwnersError } = listingOwnerIds.length
@@ -572,14 +574,32 @@ Deno.serve(async (req) => {
     if (founderError?.error) throw new Error("Não foi possível calcular o progresso dos parceiros fundadores: " + founderError.error.message);
     const founderCount = founderTotal.count || 0;
     const revenue = (paid.data || []).reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
+    const founderPaymentRows = founderPayments.data || [];
+    const founderPaidRevenue = founderPaymentRows.filter((row: any) => row.status === "PAID").reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
+    const billingByUser = new Map((partnerBillingAccounts.data || []).map((row: any) => [row.user_id, row]));
+    const paymentsByUser = new Map<string, any[]>();
+    for (const paymentRow of founderPaymentRows) {
+      const list = paymentsByUser.get(paymentRow.user_id) || [];
+      if (list.length < 10) list.push(paymentRow);
+      paymentsByUser.set(paymentRow.user_id, list);
+    }
+    const partnerApplicationsWithBilling = (partnerApps.data || []).map((application: any) => ({
+      ...application,
+      billing: billingByUser.get(application.user_id) || null,
+      billingPayments: paymentsByUser.get(application.user_id) || [],
+    }));
+    const founderPendingPayments = (partnerBillingAccounts.data || []).filter((row: any) => row.billing_status === "aguardando_pagamento").length;
+    const founderOverduePartners = (partnerBillingAccounts.data || []).filter((row: any) => row.billing_status === "inadimplente").length;
     const byState = (acquisitionLeads.data || []).reduce((acc: Record<string, number>, row: any) => { const uf = String(row.state || "").trim().toUpperCase(); if (uf) acc[uf] = (acc[uf] || 0) + 1; return acc; }, {});
     return reply({
       totals: {
         users: users.count || 0, ads: ads.count || 0, pendingAds: pending.count || 0,
         paidRevenue: revenue, activeBoosts: boosts.count || 0, activeStores: stores.count || 0,
         activePartners: partnerAccounts.count || 0, pendingPartners: founderPending.count || 0,
+        founderPaidRevenue, founderPendingPayments, founderOverduePartners,
       },
-      orders: orders.data || [], listings: adminListings, partnerApplications: partnerApps.data || [],
+      orders: orders.data || [], listings: adminListings, partnerApplications: partnerApplicationsWithBilling,
+      founderPayments: founderPaymentRows,
       founderCampaign: { total: founderCount, pending: founderPending.count || 0, approved: founderApproved.count || 0, rejected: founderRejected.count || 0, remainingTarget: Math.max(0, 500 - founderCount), progressPercent: Math.min(100, Math.round(founderCount / 500 * 100)) },
       acquisition: { total: acquisitionLeads.count || 0, byState, newLeads: (acquisitionLeads.data || []).filter(x => x.status === "novo").length, leads: acquisitionLeads.data || [], events: acquisitionEvents.data || [] },
     });

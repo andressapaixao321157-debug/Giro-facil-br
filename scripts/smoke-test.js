@@ -14,6 +14,9 @@ const webhookPath = "supabase/functions/asaas-webhook/index.ts";
 const webhook = fs.existsSync(webhookPath) ? fs.readFileSync(webhookPath, "utf8") : "";
 const founderMigrationPath = "supabase/migrations/20261123193000_giro_founder_500_campaign.sql";
 const founderMigration = fs.existsSync(founderMigrationPath) ? fs.readFileSync(founderMigrationPath, "utf8") : "";
+const founderBillingMigrationPath = "supabase/migrations/20261231120000_founder_partner_billing.sql";
+const founderBillingMigration = fs.existsSync(founderBillingMigrationPath) ? fs.readFileSync(founderBillingMigrationPath, "utf8") : "";
+
 const assistantWorkflow = fs.existsSync(assistantWorkflowPath) ? fs.readFileSync(assistantWorkflowPath, "utf8") : "";
 const config = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
 const checks = [];
@@ -141,6 +144,34 @@ check("Ficha de parceiro abre e fecha por controle acessível sem alterar os cad
   html.includes('aria-expanded="false"') &&
   html.includes('founderListRoot.addEventListener("click"') &&
   html.includes('toggle.setAttribute("aria-expanded",String(opening))'));
+check("Cobrança de Parceiro Fundador mantém mensalidade de R$ 39 e separa aprovação de situação financeira",
+  founderBillingMigration.includes("billing_status") &&
+  founderBillingMigration.includes("'nao_cobrado','aguardando_pagamento','em_dia','inadimplente','cancelado'") &&
+  admin.includes('body?.action === "create_founder_billing"') &&
+  admin.includes('amount: 39') &&
+  admin.includes('billing_status: "aguardando_pagamento"'));
+check("Geração de cobrança recorrente suporta PIX, boleto e cartão sem enviar notificações automaticamente",
+  admin.includes('["PIX", "BOLETO", "CREDIT_CARD"]') &&
+  admin.includes('billingType, value: 39') &&
+  admin.includes('notificationDisabled: true') &&
+  admin.includes('Nenhuma cobrança é enviada automaticamente ao parceiro.'));
+check("Histórico de mensalidades é protegido por RLS e restrito ao service_role",
+  founderBillingMigration.includes("alter table public.founder_partner_payments enable row level security") &&
+  founderBillingMigration.includes("revoke all on table public.founder_partner_payments from public, anon, authenticated") &&
+  founderBillingMigration.includes("grant all on table public.founder_partner_payments to service_role"));
+check("Webhook registra pagamentos fundadores e impede renovar duas vezes pelo mesmo pagamento",
+  webhook.includes('from("founder_partner_payments")') &&
+  webhook.includes('onConflict: "asaas_payment_id", ignoreDuplicates: true') &&
+  webhook.includes('.is("paid_at", null)') &&
+  webhook.includes('billing_status: "em_dia"') &&
+  webhook.includes('billing_status: "inadimplente"'));
+check("Painel do proprietário mostra situação financeira, faturas e histórico dos parceiros",
+  html.includes("Mensalidades recebidas") &&
+  html.includes("Aguardando pagamento") &&
+  html.includes("Inadimplentes") &&
+  html.includes("Abrir cobrança no Asaas") &&
+  html.includes("Histórico de pagamentos") &&
+  html.includes('data-founder-bill'));
 check("Painel administrativo separado e protegido por papel admin",
   hasId("adminPanel") && hasId("adminOpen") &&
   html.includes('profile?.papel==="admin"') &&

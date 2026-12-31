@@ -1212,6 +1212,13 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
       <div class="owner-shortcuts" aria-label="Atalhos do proprietário">
         <a href="#adminTotals">Visão geral</a><a href="#adminListings">Anúncios</a><a href="#adminOrders">Financeiro</a><a href="#adminPartners">Parceiros</a><a href="#adminAcquisitionLeads">Captação nacional</a><a href="#ownerAgentControl">Central 24h</a><a href="#agentConsole">Agentes inteligentes</a>
       </div>
+      <div class="admin-command-center" aria-label="Navegação e busca administrativa">
+        <div class="admin-command-copy"><span>COMANDO CENTRAL</span><strong>Encontre e gerencie qualquer área do Giro Fácil</strong><small>Atalhos rápidos para as operações mais importantes.</small></div>
+        <div class="admin-global-search"><label class="sr-only" for="adminGlobalSearch">Pesquisar no painel administrativo</label><input id="adminGlobalSearch" type="search" maxlength="100" placeholder="Buscar parceiro, anúncio, usuário, pagamento..."><button id="adminGlobalSearchBtn" type="button">Pesquisar</button></div>
+        <nav class="admin-module-nav" aria-label="Módulos administrativos">
+          <a href="#adminTotals"><span>▦</span> Visão geral</a><a href="#adminFounderCampaign"><span>♙</span> Parceiros</a><a href="#adminListings"><span>▤</span> Anúncios</a><a href="#adminOrders"><span>◈</span> Financeiro</a><a href="#adminUsers"><span>◎</span> Clientes</a><a href="#adminSupportInbox"><span>✉</span> Atendimento</a><a href="#adminAcquisitionLeads"><span>⌖</span> Captação</a><a href="#ownerAgentControl"><span>✦</span> Robôs IA</a><a href="#adminHealth"><span>⌁</span> Saúde do sistema</a><a href="#adminSettings"><span>⚙</span> Configurações</a>
+        </nav>
+      </div>
       <div class="owner-security-note"><strong>Proteção da conta</strong><span>Este painel só é exibido após autenticação e verificação do papel administrativo no Supabase. Ações privilegiadas continuam validadas no servidor.</span></div>
       <section id="ownerVoiceAssistant" class="owner-voice-card" aria-labelledby="ownerVoiceTitle">
         <div class="owner-voice-head"><div><span class="owner-eyebrow">ASSISTENTE EXCLUSIVO DO PROPRIETÁRIO</span><h2 id="ownerVoiceTitle">CHEFE · Seu assistente pessoal</h2><p id="ownerVoiceWelcome">Olá, meu chefe! Bem-vindo de volta. Estou pronto para conversar com você.</p></div><span class="owner-voice-orb" aria-hidden="true">✦</span></div>
@@ -1723,7 +1730,6 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
       $("adminAcquisitionLeads").innerHTML=leads.length?'<table style="width:100%;border-collapse:collapse;min-width:760px"><tr><th>Contato</th><th>Tipo</th><th>Local</th><th>Telefone</th><th>Origem</th><th>Status</th></tr>'+leads.map(l=>'<tr><td>'+escapeHtml(l.contact_name)+'<br>'+escapeHtml(l.business_name||"")+'<br>'+escapeHtml(l.email||"")+'</td><td>'+escapeHtml(l.lead_type)+'</td><td>'+escapeHtml(l.city)+'/'+escapeHtml(l.state)+'</td><td>'+escapeHtml(l.phone)+'</td><td>'+escapeHtml(l.source)+'</td><td><select data-acq-status="'+escapeHtml(l.id)+'">'+["novo","em_contato","qualificado","convertido","descartado"].map(st=>'<option value="'+st+'"'+(l.status===st?' selected':'')+'>'+st.replace("_"," ")+'</option>').join("")+'</select></td></tr>').join("")+'</table>':'<p class="hint">Nenhum interessado cadastrado ainda.</p>';
       $("adminAcquisitionLeads").onchange=async(ev)=>{const sel=ev.target.closest("[data-acq-status]");if(!sel)return;sel.disabled=true;try{const {data,error}=await db.functions.invoke("admin-dashboard",{body:{action:"update_acquisition_lead",leadId:sel.dataset.acqStatus,status:sel.value}});if(error)throw error;if(data?.error)throw new Error(data.error);status("adminStatus","Status do interessado atualizado.","ok");}catch(e){status("adminStatus",e.message||"Não foi possível atualizar o interessado.","err");await loadAdminDashboard();}finally{sel.disabled=false;}};
       $("adminFounderList").onclick=async(ev)=>{const btn=ev.target.closest("[data-partner-review]");if(!btn)return;btn.disabled=true;try{const {data,error}=await db.functions.invoke("admin-dashboard",{body:{action:"review_partner_application",applicationId:btn.dataset.partnerReview,decision:btn.dataset.decision}});if(error)throw error;if(data?.error)throw new Error(data.error);status("adminStatus","Solicitação de "+(data.businessName||"parceria")+" "+(data.decision==="aprovado"?"aprovada.":"rejeitada."),"ok");await loadAdminDashboard();}catch(e){status("adminStatus",e.message||"Não foi possível revisar a parceria.","err");btn.disabled=false;}};
-      $("adminPartners").onclick=async(ev)=>{const btn=ev.target.closest("[data-partner-review]");if(!btn)return;btn.disabled=true;try{const {data,error}=await db.functions.invoke("admin-dashboard",{body:{action:"review_partner_application",applicationId:btn.dataset.partnerReview,decision:btn.dataset.decision}});if(error)throw error;if(data?.error)throw new Error(data.error);status("adminStatus","Solicitação de "+(data.businessName||"parceria")+" "+(data.decision==="aprovado"?"aprovada.":"rejeitada."),"ok");await loadAdminDashboard();}catch(e){status("adminStatus",e.message||"Não foi possível revisar a parceria.","err");btn.disabled=false;}};
       $("adminListings").onclick=async(ev)=>{const btn=ev.target.closest("[data-moderate]");if(!btn)return;btn.disabled=true;const original=btn.textContent;btn.textContent="Processando…";try{const {data,error}=await db.functions.invoke("admin-dashboard",{body:{action:"moderate_listing",listingId:btn.dataset.moderate,status:btn.dataset.nextStatus}});if(error){let detail=error.message||"Falha na moderação.";try{const payload=await error.context?.clone?.().json();if(payload?.error)detail=payload.error;}catch{}throw new Error(detail);}if(data?.error)throw new Error(data.error);status("adminStatus",btn.dataset.nextStatus==="ativo"?"Anúncio aprovado e publicado.":"Anúncio reprovado.", "ok");await loadAdminDashboard();await loadListings();}catch(e){status("adminStatus",e.message||"Não foi possível atualizar o anúncio.","err");btn.disabled=false;btn.textContent=original;}};
       status("adminStatus","Painel atualizado com dados do servidor.","ok");
     }catch(e){status("adminStatus",e.message||"Não foi possível carregar o painel.","err");}
@@ -2338,6 +2344,60 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
   }
   $("ownerVoiceStart").onclick=()=>{startOwnerVoiceConversation();};
   $("ownerVoiceStop").onclick=stopOwnerVoiceConversation;
+  const adminSearchCandidates="#adminPanel .partner-card,#adminPanel #adminUsers tr,#adminPanel #adminListings article,#adminPanel #adminOrders tr,#adminPanel .admin-support-item,#adminPanel #adminAcquisitionLeads tr,#adminPanel .admin-analytics-card";
+  function runAdminGlobalSearch(){
+    const field=$("adminGlobalSearch");
+    if(!field)return;
+    const term=field.value.trim().toLocaleLowerCase("pt-BR");
+    const candidates=[...document.querySelectorAll(adminSearchCandidates)];
+    candidates.forEach(node=>node.classList.remove("admin-search-match","admin-search-muted"));
+    if(!term){status("adminStatus","Digite um nome, cidade, anúncio ou informação para pesquisar no painel.","");return;}
+    const matches=candidates.filter(node=>node.textContent.toLocaleLowerCase("pt-BR").includes(term));
+    if(!matches.length){status("adminStatus","Nenhum resultado encontrado para: "+field.value.trim(), "err");return;}
+    matches.forEach(node=>node.classList.add("admin-search-match"));
+    matches[0].scrollIntoView({behavior:"smooth",block:"center"});
+    status("adminStatus",matches.length+" resultado(s) destacado(s) para “"+field.value.trim()+"”.","ok");
+  }
+  $("adminGlobalSearchBtn").onclick=runAdminGlobalSearch;
+  $("adminGlobalSearch").addEventListener("keydown",event=>{if(event.key==="Enter"){event.preventDefault();runAdminGlobalSearch();}});
+  const adminPanelRoot=$("adminPanel");
+  if(adminPanelRoot&&!adminPanelRoot.dataset.partnerReviewBound){
+    adminPanelRoot.dataset.partnerReviewBound="true";
+    adminPanelRoot.addEventListener("click",async event=>{
+      const btn=event.target.closest("#adminPartners [data-partner-review]");
+      if(!btn)return;
+      event.preventDefault();
+      if(btn.dataset.busy==="true")return;
+      const card=btn.closest(".partner-card");
+      const decision=btn.dataset.decision;
+      const applicationId=btn.dataset.partnerReview;
+      if(!applicationId||!["aprovado","rejeitado"].includes(decision)){
+        status("adminStatus","Não foi possível identificar esta solicitação. Atualize o painel e tente novamente.","err");
+        return;
+      }
+      const buttons=card?[...card.querySelectorAll("button")]:[btn];
+      buttons.forEach(button=>{button.disabled=true;});
+      btn.dataset.busy="true";
+      const original=btn.textContent;
+      btn.textContent=decision==="aprovado"?"Aprovando…":"Rejeitando…";
+      try{
+        const {data,error}=await db.functions.invoke("admin-dashboard",{body:{action:"review_partner_application",applicationId,decision}});
+        if(error){
+          let detail=error.message||"Falha ao enviar a decisão ao servidor.";
+          try{const payload=await error.context?.clone?.().json();if(payload?.error)detail=payload.error;}catch{}
+          throw new Error(detail);
+        }
+        if(!data?.success)throw new Error(data?.error||"O servidor não confirmou a análise da solicitação.");
+        status("adminStatus","Solicitação de "+(data.businessName||"parceria")+" "+(data.decision==="aprovado"?"aprovada. O cadastro do parceiro foi atualizado.":"rejeitada.") ,"ok");
+        await loadAdminDashboard();
+      }catch(error){
+        status("adminStatus",error.message||"Não foi possível concluir a análise. Confira a conexão e tente novamente.","err");
+        buttons.forEach(button=>{button.disabled=false;});
+        btn.dataset.busy="false";
+        btn.textContent=original;
+      }
+    });
+  }
   $("adminRefresh").onclick=loadAdminDashboard;
   $("ownerAgentRefresh").onclick=loadOwnerAgentControlCenter;
   $("partnerOpen").onclick=async()=>{
@@ -4218,6 +4278,40 @@ button:not(:disabled):active,.btn:active{transform:scale(.985)}
     #adminPanel .admin-home-grid { grid-template-columns: 1fr !important; }
     #adminPanel .admin-home-card { min-height: 96px; }
   }
+
+/* Centro de comando administrativo — navegação profissional e responsiva */
+.admin-command-center{margin:18px 0 22px;padding:17px;border:1px solid #36577f;border-radius:17px;background:linear-gradient(135deg,#10294d,#0b1d39);box-shadow:0 10px 26px #020b1d38}
+.admin-command-copy{display:flex;flex-direction:column;gap:4px;margin-bottom:13px}
+.admin-command-copy>span{font-size:10px;font-weight:900;letter-spacing:1.5px;color:#ffad55}
+.admin-command-copy>strong{font-size:16px;color:#fff;letter-spacing:-.2px}
+.admin-command-copy>small{font-size:12px;color:#b9cbe2}
+.admin-global-search{display:flex;gap:8px;margin-bottom:13px}
+.admin-global-search input{flex:1;min-width:0;min-height:44px;padding:10px 13px}
+.admin-global-search button{min-height:44px;padding:0 18px;background:#ff8a16;color:#14233b;font-weight:900;border:0}
+.admin-module-nav{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+.admin-module-nav a{display:flex;align-items:center;gap:8px;min-height:43px;padding:9px 10px;border:1px solid #3b5a80;border-radius:10px;background:#ffffff0a;color:#e8f1ff;text-decoration:none;font-size:12px;font-weight:750;transition:background .18s,border-color .18s,transform .18s}
+.admin-module-nav a span{display:grid;place-items:center;width:23px;height:23px;flex:0 0 23px;border-radius:7px;background:#27476c;color:#ffb66f;font-size:14px}
+.admin-module-nav a:hover,.admin-module-nav a:focus-visible{background:#203e65;border-color:#ff9b39;transform:translateY(-1px);outline:none}
+#adminPanel .partner-card{position:relative;display:flex;flex-direction:column;gap:10px}
+#adminPanel .partner-actions{display:flex;gap:9px;flex-wrap:wrap}
+#adminPanel .partner-actions button{flex:1 1 130px;min-height:46px;font-weight:850}
+#adminPanel .partner-actions button:disabled{opacity:.55;cursor:wait}
+#adminPanel .partner-actions button:not(.secondary){background:#ff8a16;color:#14233b;border:1px solid #ff9d3b}
+#adminPanel .admin-search-match{outline:2px solid #ff9b39!important;outline-offset:3px;box-shadow:0 0 0 5px #ff9b3920!important}
+#adminPanel .admin-search-muted{opacity:.55}
+#adminPanel [id^="admin"],#adminPanel #ownerAgentControl,#adminPanel #agentConsole{scroll-margin-top:18px}
+#adminPanel .admin-module-nav a:focus-visible,#adminPanel button:focus-visible,#adminPanel input:focus-visible{outline:2px solid #ffb66f;outline-offset:3px}
+@media(max-width:900px){.admin-module-nav{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:560px){
+ .admin-command-center{padding:13px;margin:14px 0 18px}
+ .admin-command-copy>strong{font-size:14px}
+ .admin-global-search{flex-direction:column}
+ .admin-global-search button{width:100%}
+ .admin-module-nav{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+ .admin-module-nav a{font-size:11px;padding:8px;min-height:41px}
+ #adminPanel .partner-actions{display:grid;grid-template-columns:1fr 1fr}
+ #adminPanel .partner-actions button{min-width:0;padding:8px 6px}
+}
 </style>
 
 </body>

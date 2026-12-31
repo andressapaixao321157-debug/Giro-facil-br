@@ -94,7 +94,7 @@ Deno.serve(async (req) => {
               if (boostUpdateError) throw boostUpdateError;
             }
           }
-          if (checkoutOrder.kind === "store") {
+          if (checkoutOrder.kind === "store" && checkoutOrder.plan_code !== "loja_fundador") {
             const { data: storePlan, error: storeLookupError } = await admin.from("store_plans")
               .select("id,status").eq("order_id", checkoutOrder.id).maybeSingle();
             if (storeLookupError) throw storeLookupError;
@@ -106,6 +106,7 @@ Deno.serve(async (req) => {
               }).eq("id", storePlan.id).eq("status", "awaiting_payment");
               if (storeUpdateError) throw storeUpdateError;
             }
+
           }
         }
       }
@@ -122,6 +123,13 @@ Deno.serve(async (req) => {
           updated_at: new Date().toISOString(),
         }).eq("id", subscriptionOrder.id);
         if (subscriptionUpdateError) throw subscriptionUpdateError;
+        if (subscriptionOrder.kind === "store") {
+          const { error: partnerBillingUpdateError } = await admin.from("partner_accounts").update({
+            asaas_subscription_id: subscription.id, billing_status: "aguardando_pagamento",
+            billing_type: "PIX",
+          }).eq("user_id", subscriptionOrder.user_id);
+          if (partnerBillingUpdateError) throw partnerBillingUpdateError;
+        }
         if (subscriptionOrder.kind === "monthly") {
           await admin.from("perfis").update({ plano_asaas_subscription_id: subscription.id })
             .eq("id", subscriptionOrder.user_id);
@@ -135,6 +143,12 @@ Deno.serve(async (req) => {
         .select("id").eq("asaas_subscription_id", subscription.id).eq("kind", "store").maybeSingle();
       if (storeOrderError) throw storeOrderError;
       if (storeOrder) {
+        const { data: founderOrder } = await admin.from("payment_orders").select("user_id,plan_code").eq("id", storeOrder.id).maybeSingle();
+        if (founderOrder?.plan_code === "loja_fundador") {
+          const { error: partnerCancelError } = await admin.from("partner_accounts").update({ billing_status: "cancelado" })
+            .eq("user_id", founderOrder.user_id);
+          if (partnerCancelError) throw partnerCancelError;
+        }
         const { error: storeDeactivateError } = await admin.from("store_plans").update({ status: "cancelled" })
           .eq("order_id", storeOrder.id).eq("status", "active");
         if (storeDeactivateError) throw storeDeactivateError;
@@ -209,7 +223,84 @@ Deno.serve(async (req) => {
           }
         }
 
-        if (order.kind === "store") {
+        if (order.kind === "store" && order.plan_code === "loja_fundador") {
+          const now = new Date();
+          const { data: existingFounderPayment, error: founderPaymentLookupError } = await admin.from("founder_partner_payments")
+            .select("id,status,paid_at").eq("asaas_payment_id", payment.id).maybeSingle();
+          if (founderPaymentLookupError) throw founderPaymentLookupError;
+          const paymentStatus = paid ? "PAID" : refunded ? "REFUNDED"
+            : payload.event === "PAYMENT_OVERDUE" ? "OVERDUE" : String(payment.status || order.status);
+          const paidAt = paid ? (payment.paymentDate || payment.clientPaymentDate || now.toISOString()) : null;
+          let firstSettlement = false;
+          const historyRow = {
+            order_id: order.id, user_id: order.user_id, asaas_payment_id: payment.id,
+            asaas_subscription_id: payment.subscription || order.asaas_subscription_id || null,
+            amount: Number(payment.value || order.amount || 39),
+            billing_type: payment.billingType || order.billing_type,
+            status: paymentStatus, due_date: payment.dueDate || null,
+            paid_at: paidAt, invoice_url: payment.invoiceUrl || payment.bankSlipUrl || null,
+            updated_at: now.toISOString(),
+          };
+          if (!existingFounderPayment) {
+            const { data: insertedPayment, error: insertPaymentError } = await admin.from("founder_partner_payments")
+              .upsert(historyRow, { onConflict: "asaas_payment_id", ignoreDuplicates: true })
+              .select("id").maybeSingle();
+            if (insertPaymentError) throw insertPaymentError;
+            firstSettlement = Boolean(paid && insertedPayment);
+          } else if (paid && !existingFounderPayment.paid_at) {
+            const { data: settledPayment, error: settleError } = await admin.from("founder_partner_payments")
+              .update({ ...historyRow, paid_at: paidAt })
+              .eq("id", existingFounderPayment.id).is("paid_at", null).select("id").maybeSingle();
+            if (settleError) throw settleError;
+            firstSettlement = Boolean(settledPayment);
+          } else {
+            const { error: historyUpdateError } = await admin.from("founder_partner_payments")
+              .update(historyRow).eq("id", existingFounderPayment.id);
+            if (historyUpdateError) throw historyUpdateError;
+          }
+
+          if (paid) {
+            if (firstSettlement) {
+              const { data: founderPlan, error: founderPlanLookupError } = await admin.from("store_plans")
+                .select("id,status,starts_at,ends_at").eq("order_id", order.id).maybeSingle();
+              if (founderPlanLookupError) throw founderPlanLookupError;
+              if (founderPlan) {
+                const currentEnd = founderPlan.ends_at ? new Date(founderPlan.ends_at) : null;
+                const starts = founderPlan.starts_at ? new Date(founderPlan.starts_at) : now;
+                const renewalBase = currentEnd && currentEnd > now ? currentEnd : now;
+                const ends = new Date(renewalBase);
+                ends.setUTCMonth(ends.getUTCMonth() + 1);
+                const { error: founderPlanUpdateError } = await admin.from("store_plans").update({
+                  status: "active", starts_at: starts.toISOString(), ends_at: ends.toISOString(),
+                }).eq("id", founderPlan.id);
+                if (founderPlanUpdateError) throw founderPlanUpdateError;
+              }
+            }
+            let nextDue = null;
+            if (payment.dueDate) {
+              const date = new Date(String(payment.dueDate) + "T00:00:00.000Z");
+              if (!Number.isNaN(date.getTime())) { date.setUTCMonth(date.getUTCMonth() + 1); nextDue = date.toISOString().slice(0,10); }
+            }
+            const { error: partnerPaidError } = await admin.from("partner_accounts").update({
+              billing_status: "em_dia", billing_last_paid_at: paidAt,
+              billing_next_due_date: nextDue,
+              billing_payment_url: payment.invoiceUrl || payment.bankSlipUrl || null,
+              asaas_subscription_id: payment.subscription || order.asaas_subscription_id || null,
+            }).eq("user_id", order.user_id);
+            if (partnerPaidError) throw partnerPaidError;
+          } else if (payload.event === "PAYMENT_OVERDUE" || refunded) {
+            const { error: partnerOverdueError } = await admin.from("partner_accounts")
+              .update({ billing_status: "inadimplente" }).eq("user_id", order.user_id);
+            if (partnerOverdueError) throw partnerOverdueError;
+            if (refunded) {
+              const { error: founderRefundError } = await admin.from("store_plans")
+                .update({ status: "refunded" }).eq("order_id", order.id);
+              if (founderRefundError) throw founderRefundError;
+            }
+          }
+        }
+
+        if (order.kind === "store" && order.plan_code !== "loja_fundador") {
           if (paid) {
             const { data: storePlan, error: storeLookupError } = await admin.from("store_plans")
               .select("id,status").eq("order_id", order.id).maybeSingle();

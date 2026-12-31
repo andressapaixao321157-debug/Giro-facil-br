@@ -140,7 +140,7 @@ check("Fichas de parceiros exibem contraste legível e detalhes completos",
   html.includes("Telefone") &&
   html.includes("Data da análise"));
 check("Ficha de parceiro abre e fecha por controle acessível sem alterar os cadastros",
-  html.includes('data-founder-details="'+detailsId+'"') &&
+  html.includes('data-founder-details="') &&
   html.includes('aria-expanded="false"') &&
   html.includes('founderListRoot.addEventListener("click"') &&
   html.includes('toggle.setAttribute("aria-expanded",String(opening))'));

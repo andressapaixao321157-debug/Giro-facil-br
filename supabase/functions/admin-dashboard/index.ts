@@ -83,6 +83,151 @@ Deno.serve(async (req) => {
 
     if (!isAdmin) return reply({ error: "Acesso restrito ao administrador." }, 403);
 
+    if (body?.action === "create_founder_billing") {
+      const applicationId = String(body.applicationId ?? "");
+      const billingType = String(body.billingType ?? "").toUpperCase();
+      const cpfCnpj = String(body.cpfCnpj ?? "").replace(/\\D/g, "");
+      if (!uuid(applicationId)) return reply({ error: "Solicitação de parceiro inválida." }, 400);
+      if (!["PIX", "BOLETO", "CREDIT_CARD"].includes(billingType)) return reply({ error: "Escolha PIX, boleto ou cartão de crédito." }, 400);
+      const { data: application, error: applicationError } = await admin.from("partner_applications")
+        .select("id,user_id,business_name,contact_name,phone,status,founder_campaign_code")
+        .eq("id", applicationId).eq("founder_campaign_code", "fundadores-500").maybeSingle();
+      if (applicationError) throw applicationError;
+      if (!application || application.status !== "aprovado") return reply({ error: "Somente Parceiros Fundadores aprovados podem receber cobrança." }, 404);
+      const { data: partner, error: partnerError } = await admin.from("partner_accounts")
+        .select("status,billing_status,asaas_subscription_id").eq("user_id", application.user_id).maybeSingle();
+      if (partnerError) throw partnerError;
+      if (!partner || partner.status !== "ativo") return reply({ error: "A conta de parceiro não está ativa." }, 409);
+      if (partner.asaas_subscription_id || ["aguardando_pagamento", "em_dia", "inadimplente"].includes(partner.billing_status)) {
+        return reply({ error: "Este parceiro já possui uma assinatura registrada. Consulte o status financeiro antes de criar outra cobrança." }, 409);
+      }
+
+      const apiKey = (Deno.env.get("ASAAS_API_KEY") || "").trim();
+      if (!apiKey) return reply({ error: "Integração Asaas não configurada no servidor." }, 503);
+      const apiUrl = apiKey.startsWith("$aact_hmlg_") ? "https://api-sandbox.asaas.com/v3"
+        : apiKey.startsWith("$aact_prod_") ? "https://api.asaas.com/v3"
+        : (Deno.env.get("ASAAS_API_URL") || "https://api.asaas.com/v3").replace(/\\/$/, "");
+      const asaasHeaders = { "Content-Type": "application/json", access_token: apiKey };
+      const { data: profileData, error: profileDataError } = await admin.from("perfis")
+        .select("nome,telefone,asaas_customer_id").eq("id", application.user_id).maybeSingle();
+      if (profileDataError) throw profileDataError;
+      const { data: authUserData, error: authUserError } = await admin.auth.admin.getUserById(application.user_id);
+      if (authUserError) throw authUserError;
+      const payerEmail = authUserData.user?.email;
+      if (!payerEmail) return reply({ error: "O parceiro precisa ter um e-mail válido na conta para gerar a cobrança." }, 400);
+      if (billingType !== "CREDIT_CARD" && ![11, 14].includes(cpfCnpj.length) && !profileData?.asaas_customer_id) {
+        return reply({ error: "Informe o CPF ou CNPJ do parceiro para cadastrar o pagador no Asaas. O documento será enviado ao Asaas e não será salvo no Giro Fácil." }, 400);
+      }
+
+      const { data: order, error: orderError } = await admin.from("payment_orders").insert({
+        user_id: application.user_id, kind: "store", billing_type: billingType, amount: 39,
+        status: "CREATING", asaas_customer_id: profileData?.asaas_customer_id || null, plan_code: "loja_fundador",
+      }).select("id").single();
+      if (orderError || !order) throw new Error("Não foi possível registrar a cobrança do parceiro.");
+
+      let customerId = profileData?.asaas_customer_id || null;
+      let subscriptionId: string | null = null;
+      let paymentUrl: string | null = null;
+      let nextDueDate = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+      try {
+        if (billingType !== "CREDIT_CARD") {
+          if (customerId) {
+            const check = await fetch(`${apiUrl}/customers/${encodeURIComponent(customerId)}`, { headers: asaasHeaders });
+            if (check.status === 404) customerId = null;
+            else if (!check.ok) {
+              const detail = await check.json().catch(() => ({}));
+              throw new Error(detail.errors?.[0]?.description || detail.message || "Não foi possível validar o cadastro do pagador no Asaas.");
+            }
+          }
+          if (!customerId) {
+            const customerResponse = await fetch(`${apiUrl}/customers`, {
+              method: "POST", headers: asaasHeaders,
+              body: JSON.stringify({
+                name: String(profileData?.nome || application.contact_name || application.business_name).trim(),
+                cpfCnpj, email: payerEmail, mobilePhone: application.phone || profileData?.telefone || undefined,
+                externalReference: application.user_id, notificationDisabled: true,
+              }),
+            });
+            const customer = await customerResponse.json().catch(() => ({}));
+            if (!customerResponse.ok || !customer.id) throw new Error(customer.errors?.[0]?.description || customer.message || "O Asaas não conseguiu cadastrar o pagador.");
+            customerId = customer.id;
+            const { error: saveCustomerError } = await admin.from("perfis").update({ asaas_customer_id: customerId }).eq("id", application.user_id);
+            if (saveCustomerError) throw saveCustomerError;
+          }
+          const subscriptionResponse = await fetch(`${apiUrl}/subscriptions`, {
+            method: "POST", headers: asaasHeaders,
+            body: JSON.stringify({
+              customer: customerId, billingType, value: 39, nextDueDate, cycle: "MONTHLY",
+              description: "Parceiro Fundador Giro Fácil BR - mensalidade",
+              externalReference: order.id, pixAutomaticAuthorizationMode: "DISABLED",
+            }),
+          });
+          const subscription = await subscriptionResponse.json().catch(() => ({}));
+          if (!subscriptionResponse.ok || !subscription.id) throw new Error(subscription.errors?.[0]?.description || subscription.message || "O Asaas não conseguiu criar a assinatura mensal.");
+          subscriptionId = subscription.id;
+          const paymentsResponse = await fetch(`${apiUrl}/payments?subscription=${encodeURIComponent(subscriptionId)}&limit=10&offset=0`, { headers: asaasHeaders });
+          const paymentsBody = await paymentsResponse.json().catch(() => ({}));
+          const firstPayment = (paymentsBody.data || []).sort((a: any,b: any)=>String(a.dueDate||"").localeCompare(String(b.dueDate||"")))[0];
+          paymentUrl = firstPayment?.invoiceUrl || firstPayment?.bankSlipUrl || null;
+          if (firstPayment?.dueDate) nextDueDate = firstPayment.dueDate;
+        } else {
+          const webhookUrl = `${url}/functions/v1/asaas-webhook`;
+          const webhookListResponse = await fetch(`${apiUrl}/webhooks`, { headers: asaasHeaders });
+          if (!webhookListResponse.ok) throw new Error("Não foi possível confirmar o webhook de pagamentos do Asaas.");
+          const webhookList = await webhookListResponse.json().catch(() => ({}));
+          const currentWebhook = (webhookList.data || []).find((item: any) => item.url === webhookUrl);
+          if (!currentWebhook?.id) throw new Error("Webhook do Asaas não encontrado. Configure o webhook antes de criar a cobrança.");
+          const events = [...new Set([...(currentWebhook.events || []), "CHECKOUT_PAID", "CHECKOUT_CANCELED", "CHECKOUT_EXPIRED", "SUBSCRIPTION_CREATED", "SUBSCRIPTION_UPDATED", "SUBSCRIPTION_INACTIVATED", "SUBSCRIPTION_DELETED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED", "PAYMENT_OVERDUE", "PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"])];
+          const webhookUpdate = await fetch(`${apiUrl}/webhooks/${currentWebhook.id}`, { method: "PUT", headers: asaasHeaders, body: JSON.stringify({ events }) });
+          if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos da assinatura.");
+          const checkoutResponse = await fetch(`${apiUrl}/checkouts`, {
+            method: "POST", headers: asaasHeaders,
+            body: JSON.stringify({
+              billingTypes: ["CREDIT_CARD"], chargeTypes: ["RECURRENT"], minutesToExpire: 60,
+              externalReference: order.id,
+              callback: { successUrl: "https://girofacilbr.com.br/?pagamento=retorno", cancelUrl: "https://girofacilbr.com.br/?pagamento=cancelado", expiredUrl: "https://girofacilbr.com.br/?pagamento=expirado" },
+              items: [{ name: "Parceiro Fundador Giro Fácil BR", description: "Mensalidade de parceiro fundador", quantity: 1, value: 39 }],
+              subscription: { cycle: "MONTHLY", nextDueDate: `${nextDueDate} 12:00:00` },
+            }),
+          });
+          const checkout = await checkoutResponse.json().catch(() => ({}));
+          if (!checkoutResponse.ok || !checkout.id) throw new Error(checkout.errors?.[0]?.description || checkout.message || "O Asaas não conseguiu criar o checkout recorrente.");
+          subscriptionId = null;
+          paymentUrl = checkout.link || `https://asaas.com/checkoutSession/show?id=${encodeURIComponent(checkout.id)}`;
+          const { error: checkoutSaveError } = await admin.from("payment_orders").update({ asaas_checkout_id: checkout.id }).eq("id", order.id);
+          if (checkoutSaveError) throw checkoutSaveError;
+        }
+
+        const { error: planError } = await admin.from("store_plans").insert({
+          order_id: order.id, user_id: application.user_id, store_name: application.business_name,
+          plan_code: "loja_fundador", amount: 39, status: "awaiting_payment",
+        });
+        if (planError) throw planError;
+        const { error: orderSaveError } = await admin.from("payment_orders").update({
+          asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
+          payment_url: paymentUrl, status: "AWAITING_PAYMENT", updated_at: new Date().toISOString(),
+        }).eq("id", order.id);
+        if (orderSaveError) throw orderSaveError;
+        const { error: partnerSaveError } = await admin.from("partner_accounts").update({
+          billing_status: "aguardando_pagamento", billing_type: billingType,
+          asaas_subscription_id: subscriptionId, billing_next_due_date: nextDueDate,
+          billing_payment_url: paymentUrl,
+        }).eq("user_id", application.user_id);
+        if (partnerSaveError) throw partnerSaveError;
+        return reply({
+          success: true, orderId: order.id, subscriptionId, billingType, amount: 39,
+          paymentUrl, nextDueDate, billingStatus: "aguardando_pagamento",
+          message: "Assinatura mensal de R$ 39 criada. A parceria continua aprovada, mas o pagamento só será confirmado após o webhook do Asaas.",
+        });
+      } catch (billingError) {
+        await admin.from("payment_orders").update({
+          status: "FAILED", asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
+          updated_at: new Date().toISOString(),
+        }).eq("id", order.id);
+        throw billingError;
+      }
+    }
+
     if (body?.action === "admin_support_inbox") {
       const { data: conversations, error: conversationError } = await admin.from("conversas")
         .select("id,anuncio_id,comprador_id,vendedor_id,ultima_mensagem_em,anuncios(titulo)")

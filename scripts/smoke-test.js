@@ -131,6 +131,16 @@ check("Aprovação de parceiros usa delegação robusta, impede duplo clique e c
   html.includes('btn.dataset.busy==="true"') &&
   html.includes('if(!data?.success)throw new Error') &&
   !html.includes('$("adminPartners").onclick=async(ev)=>'));
+check("Fichas de parceiros exibem contraste legível e detalhes completos",
+  html.includes("#adminFounderList .founder-admin-item strong{color:#102b50!important") &&
+  html.includes("founder-details-panel") &&
+  html.includes("Telefone") &&
+  html.includes("Data da análise"));
+check("Ficha de parceiro abre e fecha por controle acessível sem alterar os cadastros",
+  html.includes('data-founder-details="'+detailsId+'"') &&
+  html.includes('aria-expanded="false"') &&
+  html.includes('founderListRoot.addEventListener("click"') &&
+  html.includes('toggle.setAttribute("aria-expanded",String(opening))'));
 check("Painel administrativo separado e protegido por papel admin",
   hasId("adminPanel") && hasId("adminOpen") &&
   html.includes('profile?.papel==="admin"') &&

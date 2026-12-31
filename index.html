@@ -1715,7 +1715,7 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
       const t=data.totals;
       const cards=[["Usuários",t.users],["Anúncios",t.ads],["Pendentes",t.pendingAds],["Receita confirmada",Number(t.paidRevenue).toLocaleString("pt-BR",{style:"currency",currency:"BRL"})],["Destaques ativos",t.activeBoosts],["Lojas ativas",t.activeStores],["Parceiros ativos",t.activePartners],["Solicitações de parceria",t.pendingPartners]];
       const campaign=data.founderCampaign||{};const founderApps=data.partnerApplications||[];let activeFounderFilter="todos";
-      const renderFounderList=()=>{const filtered=activeFounderFilter==="todos"?founderApps:founderApps.filter(p=>p.status===activeFounderFilter);$("adminFounderList").innerHTML=filtered.length?filtered.map(p=>'<article class="founder-admin-item"><strong>#'+(p.founder_number||"—")+' · '+escapeHtml(p.business_name)+'</strong><span class="founder-status '+escapeHtml(p.status)+'">'+escapeHtml(p.status)+'</span><small>'+escapeHtml(p.business_type)+' · '+escapeHtml(p.contact_name)+' · '+escapeHtml(p.city)+'/'+escapeHtml(p.state)+' · Inscrição em '+new Date(p.created_at).toLocaleString("pt-BR")+(p.reviewed_at?' · Analisada em '+new Date(p.reviewed_at).toLocaleString("pt-BR"):"")+'</small>'+(p.status==="pendente"?'<div class="partner-actions"><button type="button" data-partner-review="'+p.id+'" data-decision="aprovado">Aprovar</button><button type="button" class="secondary" data-partner-review="'+p.id+'" data-decision="rejeitado">Rejeitar</button></div>':"")+"</article>").join(""):'<p class="hint">Nenhuma inscrição nesta situação.</p>';};
+      const renderFounderList=()=>{const filtered=activeFounderFilter==="todos"?founderApps:founderApps.filter(p=>p.status===activeFounderFilter);$("adminFounderList").innerHTML=filtered.length?filtered.map((p,i)=>{const created=p.created_at?new Date(p.created_at).toLocaleString("pt-BR"):"Não informado";const reviewed=p.reviewed_at?new Date(p.reviewed_at).toLocaleString("pt-BR"):"Ainda não analisada";const detailsId="founder-details-"+String(p.id).replace(/[^a-zA-Z0-9_-]/g,"");return '<article class="founder-admin-item"><div class="founder-item-heading"><strong>#'+escapeHtml(p.founder_number||"—")+' · '+escapeHtml(p.business_name||"Empresa não informada")+'</strong><span class="founder-status '+escapeHtml(p.status)+'">'+escapeHtml(p.status)+'</span></div><p class="founder-item-summary">'+escapeHtml(p.business_type||"Tipo não informado")+' · '+escapeHtml(p.contact_name||"Responsável não informado")+' · '+escapeHtml(p.city||"")+'/'+escapeHtml(p.state||"")+'</p><small>Inscrição: '+escapeHtml(created)+' · Análise: '+escapeHtml(reviewed)+'</small><button type="button" class="founder-details-toggle secondary" data-founder-details="'+detailsId+'" aria-expanded="false" aria-controls="'+detailsId+'">Ver ficha completa</button><div class="founder-details-panel" id="'+detailsId+'" hidden><dl><div><dt>Empresa</dt><dd>'+escapeHtml(p.business_name||"Não informado")+'</dd></div><div><dt>Responsável</dt><dd>'+escapeHtml(p.contact_name||"Não informado")+'</dd></div><div><dt>Telefone</dt><dd>'+(p.phone?'<a href="tel:'+escapeHtml(String(p.phone).replace(/[^0-9+]/g,""))+'">'+escapeHtml(p.phone)+'</a>':"Não informado")+'</dd></div><div><dt>Tipo de negócio</dt><dd>'+escapeHtml(p.business_type||"Não informado")+'</dd></div><div><dt>Cidade / UF</dt><dd>'+escapeHtml([p.city,p.state].filter(Boolean).join(" / ")||"Não informado")+'</dd></div><div><dt>Número de fundador</dt><dd>'+escapeHtml(p.founder_number||"Não atribuído")+'</dd></div><div><dt>Data da inscrição</dt><dd>'+escapeHtml(created)+'</dd></div><div><dt>Data da análise</dt><dd>'+escapeHtml(reviewed)+'</dd></div><div><dt>Situação</dt><dd>'+escapeHtml(p.status||"Não informada")+'</dd></div></dl></div>'+(p.status==="pendente"?'<div class="partner-actions"><button type="button" data-partner-review="'+p.id+'" data-decision="aprovado">Aprovar</button><button type="button" class="secondary" data-partner-review="'+p.id+'" data-decision="rejeitado">Rejeitar</button></div>':"")+'</article>';}).join(""):'<p class="hint">Nenhuma inscrição nesta situação.</p>';};
       $("adminFounderStats").innerHTML=[[ "Inscrições recebidas",campaign.total||0 ],[ "Pendentes",campaign.pending||0 ],[ "Aprovadas",campaign.approved||0 ],[ "Meta restante",campaign.remainingTarget??500 ]].map(([label,value])=>'<div class="panel"><strong>'+label+'</strong><div style="font-size:22px;margin-top:8px">'+value+'</div></div>').join("");
       $("adminFounderProgress").style.width=(campaign.progressPercent||0)+"%";$("adminFounderProgress").parentElement.setAttribute("aria-valuenow",String(campaign.progressPercent||0));$("adminFounderProgress").parentElement.setAttribute("role","progressbar");$("adminFounderProgress").parentElement.setAttribute("aria-valuemin","0");$("adminFounderProgress").parentElement.setAttribute("aria-valuemax","100");
       $("adminFounderList").innerHTML="";renderFounderList();$("adminFounderList").parentElement.querySelectorAll("[data-founder-filter]").forEach(btn=>btn.classList.toggle("active",btn.dataset.founderFilter===activeFounderFilter));
@@ -2360,6 +2360,20 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
   }
   $("adminGlobalSearchBtn").onclick=runAdminGlobalSearch;
   $("adminGlobalSearch").addEventListener("keydown",event=>{if(event.key==="Enter"){event.preventDefault();runAdminGlobalSearch();}});
+  const founderListRoot=$("adminFounderList");
+  if(founderListRoot&&!founderListRoot.dataset.detailsBound){
+    founderListRoot.dataset.detailsBound="true";
+    founderListRoot.addEventListener("click",event=>{
+      const toggle=event.target.closest("[data-founder-details]");
+      if(!toggle)return;
+      const panel=$(toggle.dataset.founderDetails);
+      if(!panel)return;
+      const opening=panel.hidden;
+      panel.hidden=!opening;
+      toggle.setAttribute("aria-expanded",String(opening));
+      toggle.textContent=opening?"Ocultar ficha":"Ver ficha completa";
+    });
+  }
   const adminPanelRoot=$("adminPanel");
   if(adminPanelRoot&&!adminPanelRoot.dataset.partnerReviewBound){
     adminPanelRoot.dataset.partnerReviewBound="true";
@@ -4312,6 +4326,20 @@ button:not(:disabled):active,.btn:active{transform:scale(.985)}
  #adminPanel .partner-actions{display:grid;grid-template-columns:1fr 1fr}
  #adminPanel .partner-actions button{min-width:0;padding:8px 6px}
 }
+
+/* Fichas de parceiros: contraste, leitura e detalhes acessíveis */
+#adminFounderList .founder-admin-item{background:#fff!important;color:#172b49!important;border:1px solid #cbd8e8;box-shadow:0 5px 18px #061b3a20;padding:16px}
+#adminFounderList .founder-admin-item strong{color:#102b50!important;font-size:15px;line-height:1.4}
+#adminFounderList .founder-admin-item small,#adminFounderList .founder-item-summary{color:#465a75!important;font-size:12px;line-height:1.55}
+#adminFounderList .founder-item-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#adminFounderList .founder-details-toggle{margin-top:8px;min-height:36px;padding:7px 12px;background:#eaf1fa;color:#18375f;border:1px solid #c8d6e8;font-weight:800}
+#adminFounderList .founder-details-panel{margin-top:12px;padding:13px;border:1px solid #d7e2f0;border-radius:11px;background:#f5f8fc}
+#adminFounderList .founder-details-panel dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0}
+#adminFounderList .founder-details-panel dl>div{min-width:0}
+#adminFounderList .founder-details-panel dt{font-size:10px;font-weight:900;letter-spacing:.5px;text-transform:uppercase;color:#64748b;margin-bottom:3px}
+#adminFounderList .founder-details-panel dd{margin:0;color:#172b49;font-size:13px;font-weight:650;overflow-wrap:anywhere}
+#adminFounderList .founder-details-panel a{color:#1459a6;text-decoration:underline}
+@media(max-width:520px){#adminFounderList .founder-details-panel dl{grid-template-columns:1fr}#adminFounderList .founder-admin-item{padding:13px}}
 </style>
 
 </body>

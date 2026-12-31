@@ -121,7 +121,7 @@ Deno.serve(async (req) => {
     const subscription = payload.subscription;
     if (subscription?.id && payload.event === "SUBSCRIPTION_CREATED" && subscription.externalReference) {
       const { data: subscriptionOrder, error: subscriptionLookupError } = await admin.from("payment_orders")
-        .select("id,user_id,kind").eq("id", subscription.externalReference).maybeSingle();
+        .select("id,user_id,kind,billing_type,plan_code").eq("id", subscription.externalReference).maybeSingle();
       if (subscriptionLookupError) throw subscriptionLookupError;
       if (subscriptionOrder) {
         const { error: subscriptionUpdateError } = await admin.from("payment_orders").update({
@@ -132,7 +132,7 @@ Deno.serve(async (req) => {
         if (subscriptionOrder.kind === "store") {
           const { error: partnerBillingUpdateError } = await admin.from("partner_accounts").update({
             asaas_subscription_id: subscription.id, billing_status: "aguardando_pagamento",
-            billing_type: subscription.billingType || null,
+            billing_type: subscription.billingType || subscriptionOrder.billing_type || null,
           }).eq("user_id", subscriptionOrder.user_id);
           if (partnerBillingUpdateError) throw partnerBillingUpdateError;
         }

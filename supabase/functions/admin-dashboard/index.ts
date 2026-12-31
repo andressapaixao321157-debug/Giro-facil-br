@@ -83,6 +83,163 @@ Deno.serve(async (req) => {
 
     if (!isAdmin) return reply({ error: "Acesso restrito ao administrador." }, 403);
 
+    if (body?.action === "create_founder_billing") {
+      const applicationId = String(body.applicationId ?? "");
+      const billingType = String(body.billingType ?? "").toUpperCase();
+      const cpfCnpj = String(body.cpfCnpj ?? "").replace(/\\D/g, "");
+      if (!uuid(applicationId)) return reply({ error: "Solicitação de parceiro inválida." }, 400);
+      if (!["PIX", "BOLETO", "CREDIT_CARD"].includes(billingType)) return reply({ error: "Escolha PIX, boleto ou cartão de crédito." }, 400);
+      const { data: application, error: applicationError } = await admin.from("partner_applications")
+        .select("id,user_id,business_name,contact_name,phone,status,founder_campaign_code")
+        .eq("id", applicationId).eq("founder_campaign_code", "fundadores-500").maybeSingle();
+      if (applicationError) throw applicationError;
+      if (!application || application.status !== "aprovado") return reply({ error: "Somente Parceiros Fundadores aprovados podem receber cobrança." }, 404);
+      const { data: partner, error: partnerError } = await admin.from("partner_accounts")
+        .select("status,billing_status,asaas_subscription_id").eq("user_id", application.user_id).maybeSingle();
+      if (partnerError) throw partnerError;
+      if (!partner || partner.status !== "ativo") return reply({ error: "A conta de parceiro não está ativa." }, 409);
+      if (partner.asaas_subscription_id || ["aguardando_pagamento", "em_dia", "inadimplente"].includes(partner.billing_status)) {
+        return reply({ error: "Este parceiro já possui uma assinatura registrada. Consulte o status financeiro antes de criar outra cobrança." }, 409);
+      }
+
+      const apiKey = (Deno.env.get("ASAAS_API_KEY") || "").trim();
+      if (!apiKey) return reply({ error: "Integração Asaas não configurada no servidor." }, 503);
+      const apiUrl = apiKey.startsWith("$aact_hmlg_") ? "https://api-sandbox.asaas.com/v3"
+        : apiKey.startsWith("$aact_prod_") ? "https://api.asaas.com/v3"
+        : (Deno.env.get("ASAAS_API_URL") || "https://api.asaas.com/v3").replace(/\\/$/, "");
+      const asaasHeaders = { "Content-Type": "application/json", access_token: apiKey };
+      const { data: profileData, error: profileDataError } = await admin.from("perfis")
+        .select("nome,telefone,asaas_customer_id").eq("id", application.user_id).maybeSingle();
+      if (profileDataError) throw profileDataError;
+      const { data: authUserData, error: authUserError } = await admin.auth.admin.getUserById(application.user_id);
+      if (authUserError) throw authUserError;
+      const payerEmail = authUserData.user?.email;
+      if (!payerEmail) return reply({ error: "O parceiro precisa ter um e-mail válido na conta para gerar a cobrança." }, 400);
+      if (billingType !== "CREDIT_CARD" && ![11, 14].includes(cpfCnpj.length) && !profileData?.asaas_customer_id) {
+        return reply({ error: "Informe o CPF ou CNPJ do parceiro para cadastrar o pagador no Asaas. O documento será enviado ao Asaas e não será salvo no Giro Fácil." }, 400);
+      }
+
+      const { data: order, error: orderError } = await admin.from("payment_orders").insert({
+        user_id: application.user_id, kind: "store", billing_type: billingType, amount: 39,
+        status: "CREATING", asaas_customer_id: profileData?.asaas_customer_id || null, plan_code: "loja_fundador",
+      }).select("id").single();
+      if (orderError || !order) throw new Error("Não foi possível registrar a cobrança do parceiro.");
+      const { error: initialPlanError } = await admin.from("store_plans").insert({
+        order_id: order.id, user_id: application.user_id, store_name: application.business_name,
+        plan_code: "loja_fundador", amount: 39, status: "awaiting_payment",
+      });
+      if (initialPlanError) {
+        await admin.from("payment_orders").update({ status: "FAILED" }).eq("id", order.id);
+        throw new Error("Não foi possível preparar o controle da mensalidade.");
+      }
+
+      let customerId = profileData?.asaas_customer_id || null;
+      let subscriptionId: string | null = null;
+      let paymentUrl: string | null = null;
+      let nextDueDate = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
+      try {
+        const webhookUrl = `${url}/functions/v1/asaas-webhook`;
+        const webhookListResponse = await fetch(`${apiUrl}/webhooks`, { headers: asaasHeaders });
+        if (!webhookListResponse.ok) throw new Error("Não foi possível consultar o webhook do Asaas. A cobrança não foi criada.");
+        const webhookList = await webhookListResponse.json().catch(() => ({}));
+        const currentWebhook = (webhookList.data || []).find((item: any) => item.url === webhookUrl);
+        if (!currentWebhook?.id) throw new Error("Webhook do Asaas não encontrado. Configure o webhook antes de criar a cobrança.");
+        const requiredEvents = ["CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED","SUBSCRIPTION_CREATED","SUBSCRIPTION_UPDATED","SUBSCRIPTION_INACTIVATED","SUBSCRIPTION_DELETED","PAYMENT_CREATED","PAYMENT_CONFIRMED","PAYMENT_RECEIVED","PAYMENT_OVERDUE","PAYMENT_REFUNDED","PAYMENT_PARTIALLY_REFUNDED"];
+        const webhookUpdate = await fetch(`${apiUrl}/webhooks/${currentWebhook.id}`, {
+          method: "PUT", headers: asaasHeaders,
+          body: JSON.stringify({ events: [...new Set([...(currentWebhook.events || []), ...requiredEvents])] }),
+        });
+        if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos de assinatura e pagamento. A cobrança não foi criada.");
+        if (billingType !== "CREDIT_CARD") {
+          if (customerId) {
+            const check = await fetch(`${apiUrl}/customers/${encodeURIComponent(customerId)}`, { headers: asaasHeaders });
+            if (check.status === 404) customerId = null;
+            else if (!check.ok) {
+              const detail = await check.json().catch(() => ({}));
+              throw new Error(detail.errors?.[0]?.description || detail.message || "Não foi possível validar o cadastro do pagador no Asaas.");
+            }
+          }
+          if (!customerId && ![11,14].includes(cpfCnpj.length)) throw new Error("O ID de cliente salvo não existe neste ambiente Asaas. Informe o CPF/CNPJ para cadastrar o pagador novamente.");
+          if (!customerId) {
+            const customerResponse = await fetch(`${apiUrl}/customers`, {
+              method: "POST", headers: asaasHeaders,
+              body: JSON.stringify({
+                name: String(profileData?.nome || application.contact_name || application.business_name).trim(),
+                cpfCnpj, email: payerEmail, mobilePhone: application.phone || profileData?.telefone || undefined,
+                externalReference: application.user_id, notificationDisabled: true,
+              }),
+            });
+            const customer = await customerResponse.json().catch(() => ({}));
+            if (!customerResponse.ok || !customer.id) throw new Error(customer.errors?.[0]?.description || customer.message || "O Asaas não conseguiu cadastrar o pagador.");
+            customerId = customer.id;
+            const { error: saveCustomerError } = await admin.from("perfis").update({ asaas_customer_id: customerId }).eq("id", application.user_id);
+            if (saveCustomerError) throw saveCustomerError;
+          }
+          const subscriptionResponse = await fetch(`${apiUrl}/subscriptions`, {
+            method: "POST", headers: asaasHeaders,
+            body: JSON.stringify({
+              customer: customerId, billingType, value: 39, nextDueDate, cycle: "MONTHLY",
+              description: "Parceiro Fundador Giro Fácil BR - mensalidade",
+              externalReference: order.id, pixAutomaticAuthorizationMode: "DISABLED",
+            }),
+          });
+          const subscription = await subscriptionResponse.json().catch(() => ({}));
+          if (!subscriptionResponse.ok || !subscription.id) throw new Error(subscription.errors?.[0]?.description || subscription.message || "O Asaas não conseguiu criar a assinatura mensal.");
+          subscriptionId = subscription.id;
+          const paymentsResponse = await fetch(`${apiUrl}/payments?subscription=${encodeURIComponent(subscriptionId)}&limit=10&offset=0`, { headers: asaasHeaders });
+          const paymentsBody = await paymentsResponse.json().catch(() => ({}));
+          const firstPayment = (paymentsBody.data || []).sort((a: any,b: any)=>String(a.dueDate||"").localeCompare(String(b.dueDate||"")))[0];
+          paymentUrl = firstPayment?.invoiceUrl || firstPayment?.bankSlipUrl || null;
+          if (firstPayment?.dueDate) nextDueDate = firstPayment.dueDate;
+        } else {
+          // Os eventos do webhook já foram validados e habilitados antes da criação da cobrança.
+          const checkoutResponse = await fetch(`${apiUrl}/checkouts`, {
+            method: "POST", headers: asaasHeaders,
+            body: JSON.stringify({
+              billingTypes: ["CREDIT_CARD"], chargeTypes: ["RECURRENT"], minutesToExpire: 60,
+              externalReference: order.id,
+              callback: { successUrl: "https://girofacilbr.com.br/?pagamento=retorno", cancelUrl: "https://girofacilbr.com.br/?pagamento=cancelado", expiredUrl: "https://girofacilbr.com.br/?pagamento=expirado" },
+              items: [{ name: "Parceiro Fundador Giro Fácil BR", description: "Mensalidade de parceiro fundador", quantity: 1, value: 39 }],
+              subscription: { cycle: "MONTHLY", nextDueDate: `${nextDueDate} 12:00:00` },
+            }),
+          });
+          const checkout = await checkoutResponse.json().catch(() => ({}));
+          if (!checkoutResponse.ok || !checkout.id) throw new Error(checkout.errors?.[0]?.description || checkout.message || "O Asaas não conseguiu criar o checkout recorrente.");
+          subscriptionId = null;
+          paymentUrl = checkout.link || `https://asaas.com/checkoutSession/show?id=${encodeURIComponent(checkout.id)}`;
+          const { error: checkoutSaveError } = await admin.from("payment_orders").update({ asaas_checkout_id: checkout.id }).eq("id", order.id);
+          if (checkoutSaveError) throw checkoutSaveError;
+        }
+
+        const { error: orderSaveError } = await admin.from("payment_orders").update({
+          asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
+          payment_url: paymentUrl, status: "AWAITING_PAYMENT", updated_at: new Date().toISOString(),
+        }).eq("id", order.id);
+        if (orderSaveError) throw orderSaveError;
+        const { error: partnerSaveError } = await admin.from("partner_accounts").update({
+          billing_status: "aguardando_pagamento", billing_type: billingType,
+          asaas_subscription_id: subscriptionId, billing_next_due_date: nextDueDate,
+          billing_payment_url: paymentUrl,
+        }).eq("user_id", application.user_id);
+        if (partnerSaveError) throw partnerSaveError;
+        return reply({
+          success: true, orderId: order.id, subscriptionId, billingType, amount: 39,
+          paymentUrl, nextDueDate, billingStatus: "aguardando_pagamento",
+          message: "Assinatura mensal de R$ 39 criada. A parceria continua aprovada, mas o pagamento só será confirmado após o webhook do Asaas.",
+        });
+      } catch (billingError) {
+        if (subscriptionId) {
+          try { await fetch(`${apiUrl}/subscriptions/${encodeURIComponent(subscriptionId)}`, { method: "DELETE", headers: asaasHeaders }); } catch (cancelError) { console.error("Could not cancel incomplete founder subscription", cancelError); }
+        }
+        await admin.from("store_plans").update({ status: "cancelled" }).eq("order_id", order.id).eq("status", "awaiting_payment");
+        await admin.from("payment_orders").update({
+          status: "FAILED", asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
+          updated_at: new Date().toISOString(),
+        }).eq("id", order.id);
+        throw billingError;
+      }
+    }
+
     if (body?.action === "admin_support_inbox") {
       const { data: conversations, error: conversationError } = await admin.from("conversas")
         .select("id,anuncio_id,comprador_id,vendedor_id,ultima_mensagem_em,anuncios(titulo)")
@@ -390,7 +547,7 @@ Deno.serve(async (req) => {
       return reply({ success: true, listing });
     }
 
-    const [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts] = await Promise.all([
+    const [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts, partnerBillingAccounts, founderPayments] = await Promise.all([
       admin.from("perfis").select("id", { count: "exact", head: true }),
       admin.from("anuncios").select("id", { count: "exact", head: true }),
       admin.from("anuncios").select("id", { count: "exact", head: true }).eq("status", "pendente"),
@@ -403,8 +560,10 @@ Deno.serve(async (req) => {
       admin.from("acquisition_events").select("event_name,region_state,source,created_at").order("created_at", { ascending: false }).limit(1000),
       admin.from("partner_applications").select("id,user_id,business_name,business_type,contact_name,phone,city,state,status,created_at,reviewed_at,founder_campaign_code,founder_number").eq("founder_campaign_code", "fundadores-500").order("created_at", { ascending: false }).limit(500),
       admin.from("partner_accounts").select("user_id", { count: "exact", head: true }).eq("status", "ativo"),
+      admin.from("partner_accounts").select("user_id,billing_status,billing_type,asaas_subscription_id,billing_next_due_date,billing_last_paid_at,billing_payment_url").limit(500),
+      admin.from("founder_partner_payments").select("id,user_id,order_id,amount,billing_type,status,due_date,paid_at,invoice_url,created_at").order("created_at", { ascending: false }).limit(500),
     ]);
-    const queryError = [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts].find(x => x.error);
+    const queryError = [users, ads, pending, paid, orders, latestAds, boosts, stores, acquisitionLeads, acquisitionEvents, partnerApps, partnerAccounts, partnerBillingAccounts, founderPayments].find(x => x.error);
     if (queryError?.error) throw new Error("Não foi possível carregar todos os dados administrativos: " + queryError.error.message);
     const listingOwnerIds = [...new Set((latestAds.data || []).map((row: any) => row.usuario_id).filter(Boolean))];
     const { data: listingOwners, error: listingOwnersError } = listingOwnerIds.length
@@ -427,14 +586,32 @@ Deno.serve(async (req) => {
     if (founderError?.error) throw new Error("Não foi possível calcular o progresso dos parceiros fundadores: " + founderError.error.message);
     const founderCount = founderTotal.count || 0;
     const revenue = (paid.data || []).reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
+    const founderPaymentRows = founderPayments.data || [];
+    const founderPaidRevenue = founderPaymentRows.filter((row: any) => row.status === "PAID").reduce((sum: number, row: any) => sum + Number(row.amount || 0), 0);
+    const billingByUser = new Map((partnerBillingAccounts.data || []).map((row: any) => [row.user_id, row]));
+    const paymentsByUser = new Map<string, any[]>();
+    for (const paymentRow of founderPaymentRows) {
+      const list = paymentsByUser.get(paymentRow.user_id) || [];
+      if (list.length < 10) list.push(paymentRow);
+      paymentsByUser.set(paymentRow.user_id, list);
+    }
+    const partnerApplicationsWithBilling = (partnerApps.data || []).map((application: any) => ({
+      ...application,
+      billing: billingByUser.get(application.user_id) || null,
+      billingPayments: paymentsByUser.get(application.user_id) || [],
+    }));
+    const founderPendingPayments = (partnerBillingAccounts.data || []).filter((row: any) => row.billing_status === "aguardando_pagamento").length;
+    const founderOverduePartners = (partnerBillingAccounts.data || []).filter((row: any) => row.billing_status === "inadimplente").length;
     const byState = (acquisitionLeads.data || []).reduce((acc: Record<string, number>, row: any) => { const uf = String(row.state || "").trim().toUpperCase(); if (uf) acc[uf] = (acc[uf] || 0) + 1; return acc; }, {});
     return reply({
       totals: {
         users: users.count || 0, ads: ads.count || 0, pendingAds: pending.count || 0,
         paidRevenue: revenue, activeBoosts: boosts.count || 0, activeStores: stores.count || 0,
         activePartners: partnerAccounts.count || 0, pendingPartners: founderPending.count || 0,
+        founderPaidRevenue, founderPendingPayments, founderOverduePartners,
       },
-      orders: orders.data || [], listings: adminListings, partnerApplications: partnerApps.data || [],
+      orders: orders.data || [], listings: adminListings, partnerApplications: partnerApplicationsWithBilling,
+      founderPayments: founderPaymentRows,
       founderCampaign: { total: founderCount, pending: founderPending.count || 0, approved: founderApproved.count || 0, rejected: founderRejected.count || 0, remainingTarget: Math.max(0, 500 - founderCount), progressPercent: Math.min(100, Math.round(founderCount / 500 * 100)) },
       acquisition: { total: acquisitionLeads.count || 0, byState, newLeads: (acquisitionLeads.data || []).filter(x => x.status === "novo").length, leads: acquisitionLeads.data || [], events: acquisitionEvents.data || [] },
     });

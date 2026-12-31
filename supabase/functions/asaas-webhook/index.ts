@@ -70,6 +70,12 @@ Deno.serve(async (req) => {
             .eq("order_id", checkoutOrder.id).eq("status", "awaiting_payment");
           if (storeCancelError) throw storeCancelError;
         }
+        if (checkoutOrder.kind === "store" && checkoutOrder.plan_code === "loja_fundador" && ["CHECKOUT_CANCELED", "CHECKOUT_EXPIRED"].includes(payload.event)) {
+          const { error: founderCheckoutCancelError } = await admin.from("partner_accounts").update({
+            billing_status: "cancelado", asaas_subscription_id: null, billing_payment_url: null,
+          }).eq("user_id", checkoutOrder.user_id);
+          if (founderCheckoutCancelError) throw founderCheckoutCancelError;
+        }
 
         if (payload.event === "CHECKOUT_PAID") {
           if (checkoutOrder.kind === "single" && checkoutOrder.listing_id) {
@@ -94,7 +100,7 @@ Deno.serve(async (req) => {
               if (boostUpdateError) throw boostUpdateError;
             }
           }
-          if (checkoutOrder.kind === "store") {
+          if (checkoutOrder.kind === "store" && checkoutOrder.plan_code !== "loja_fundador") {
             const { data: storePlan, error: storeLookupError } = await admin.from("store_plans")
               .select("id,status").eq("order_id", checkoutOrder.id).maybeSingle();
             if (storeLookupError) throw storeLookupError;
@@ -106,6 +112,7 @@ Deno.serve(async (req) => {
               }).eq("id", storePlan.id).eq("status", "awaiting_payment");
               if (storeUpdateError) throw storeUpdateError;
             }
+
           }
         }
       }
@@ -114,7 +121,7 @@ Deno.serve(async (req) => {
     const subscription = payload.subscription;
     if (subscription?.id && payload.event === "SUBSCRIPTION_CREATED" && subscription.externalReference) {
       const { data: subscriptionOrder, error: subscriptionLookupError } = await admin.from("payment_orders")
-        .select("id,user_id,kind").eq("id", subscription.externalReference).maybeSingle();
+        .select("id,user_id,kind,billing_type,plan_code").eq("id", subscription.externalReference).maybeSingle();
       if (subscriptionLookupError) throw subscriptionLookupError;
       if (subscriptionOrder) {
         const { error: subscriptionUpdateError } = await admin.from("payment_orders").update({
@@ -122,6 +129,13 @@ Deno.serve(async (req) => {
           updated_at: new Date().toISOString(),
         }).eq("id", subscriptionOrder.id);
         if (subscriptionUpdateError) throw subscriptionUpdateError;
+        if (subscriptionOrder.kind === "store" && subscriptionOrder.plan_code === "loja_fundador") {
+          const { error: partnerBillingUpdateError } = await admin.from("partner_accounts").update({
+            asaas_subscription_id: subscription.id, billing_status: "aguardando_pagamento",
+            billing_type: subscription.billingType || subscriptionOrder.billing_type || null,
+          }).eq("user_id", subscriptionOrder.user_id);
+          if (partnerBillingUpdateError) throw partnerBillingUpdateError;
+        }
         if (subscriptionOrder.kind === "monthly") {
           await admin.from("perfis").update({ plano_asaas_subscription_id: subscription.id })
             .eq("id", subscriptionOrder.user_id);
@@ -135,6 +149,13 @@ Deno.serve(async (req) => {
         .select("id").eq("asaas_subscription_id", subscription.id).eq("kind", "store").maybeSingle();
       if (storeOrderError) throw storeOrderError;
       if (storeOrder) {
+        const { data: founderOrder } = await admin.from("payment_orders").select("user_id,plan_code").eq("id", storeOrder.id).maybeSingle();
+        if (founderOrder?.plan_code === "loja_fundador") {
+          const { error: partnerCancelError } = await admin.from("partner_accounts").update({
+            billing_status: "cancelado", asaas_subscription_id: null, billing_payment_url: null,
+          }).eq("user_id", founderOrder.user_id);
+          if (partnerCancelError) throw partnerCancelError;
+        }
         const { error: storeDeactivateError } = await admin.from("store_plans").update({ status: "cancelled" })
           .eq("order_id", storeOrder.id).eq("status", "active");
         if (storeDeactivateError) throw storeDeactivateError;
@@ -209,7 +230,95 @@ Deno.serve(async (req) => {
           }
         }
 
-        if (order.kind === "store") {
+        if (order.kind === "store" && order.plan_code === "loja_fundador") {
+          const now = new Date();
+          const { data: existingFounderPayment, error: founderPaymentLookupError } = await admin.from("founder_partner_payments")
+            .select("id,status,paid_at").eq("asaas_payment_id", payment.id).maybeSingle();
+          if (founderPaymentLookupError) throw founderPaymentLookupError;
+          const paymentStatus = paid ? "PAID" : refunded ? "REFUNDED"
+            : payload.event === "PAYMENT_OVERDUE" ? "OVERDUE" : String(payment.status || order.status);
+          const paidAt = paid ? (payment.paymentDate || payment.clientPaymentDate || now.toISOString()) : null;
+          let firstSettlement = false;
+          const historyRow = {
+            order_id: order.id, user_id: order.user_id, asaas_payment_id: payment.id,
+            asaas_subscription_id: payment.subscription || order.asaas_subscription_id || null,
+            amount: Number(payment.value || order.amount || 39),
+            billing_type: payment.billingType || order.billing_type,
+            status: paymentStatus, due_date: payment.dueDate || null,
+            paid_at: paid ? paidAt : (existingFounderPayment?.paid_at || null), invoice_url: payment.invoiceUrl || payment.bankSlipUrl || null,
+            updated_at: now.toISOString(),
+          };
+          if (!existingFounderPayment) {
+            const { data: insertedPayment, error: insertPaymentError } = await admin.from("founder_partner_payments")
+              .upsert(historyRow, { onConflict: "asaas_payment_id", ignoreDuplicates: true })
+              .select("id").maybeSingle();
+            if (insertPaymentError) throw insertPaymentError;
+            firstSettlement = Boolean(paid && insertedPayment);
+          } else if (paid && !existingFounderPayment.paid_at) {
+            const { data: settledPayment, error: settleError } = await admin.from("founder_partner_payments")
+              .update({ ...historyRow, paid_at: paidAt })
+              .eq("id", existingFounderPayment.id).is("paid_at", null).select("id").maybeSingle();
+            if (settleError) throw settleError;
+            firstSettlement = Boolean(settledPayment);
+          } else {
+            const { error: historyUpdateError } = await admin.from("founder_partner_payments")
+              .update(historyRow).eq("id", existingFounderPayment.id);
+            if (historyUpdateError) throw historyUpdateError;
+          }
+
+          if (paid) {
+            if (firstSettlement) {
+              const { data: founderPlan, error: founderPlanLookupError } = await admin.from("store_plans")
+                .select("id,status,starts_at,ends_at").eq("order_id", order.id).maybeSingle();
+              if (founderPlanLookupError) throw founderPlanLookupError;
+              if (founderPlan) {
+                const currentEnd = founderPlan.ends_at ? new Date(founderPlan.ends_at) : null;
+                const starts = founderPlan.starts_at ? new Date(founderPlan.starts_at) : now;
+                const renewalBase = currentEnd && currentEnd > now ? currentEnd : now;
+                const ends = new Date(renewalBase);
+                const originalDay = ends.getUTCDate();
+                ends.setUTCDate(1);
+                ends.setUTCMonth(ends.getUTCMonth() + 1);
+                const lastDayOfMonth = new Date(Date.UTC(ends.getUTCFullYear(), ends.getUTCMonth() + 1, 0)).getUTCDate();
+                ends.setUTCDate(Math.min(originalDay, lastDayOfMonth));
+                const { error: founderPlanUpdateError } = await admin.from("store_plans").update({
+                  status: "active", starts_at: starts.toISOString(), ends_at: ends.toISOString(),
+                }).eq("id", founderPlan.id);
+                if (founderPlanUpdateError) throw founderPlanUpdateError;
+              }
+            }
+            let nextDue = null;
+            if (payment.dueDate) {
+              const date = new Date(String(payment.dueDate) + "T00:00:00.000Z");
+              if (!Number.isNaN(date.getTime())) {
+                const originalDay = date.getUTCDate();
+                date.setUTCDate(1);
+                date.setUTCMonth(date.getUTCMonth() + 1);
+                const lastDayOfMonth = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+                date.setUTCDate(Math.min(originalDay, lastDayOfMonth));
+                nextDue = date.toISOString().slice(0,10);
+              }
+            }
+            const { error: partnerPaidError } = await admin.from("partner_accounts").update({
+              billing_status: "em_dia", billing_last_paid_at: paidAt,
+              billing_next_due_date: nextDue,
+              ...(payment.invoiceUrl || payment.bankSlipUrl ? { billing_payment_url: payment.invoiceUrl || payment.bankSlipUrl } : {}),
+              asaas_subscription_id: payment.subscription || order.asaas_subscription_id || null,
+            }).eq("user_id", order.user_id);
+            if (partnerPaidError) throw partnerPaidError;
+          } else if (payload.event === "PAYMENT_OVERDUE" || refunded) {
+            const { error: partnerOverdueError } = await admin.from("partner_accounts")
+              .update({ billing_status: "inadimplente" }).eq("user_id", order.user_id);
+            if (partnerOverdueError) throw partnerOverdueError;
+            if (refunded) {
+              const { error: founderRefundError } = await admin.from("store_plans")
+                .update({ status: "refunded" }).eq("order_id", order.id);
+              if (founderRefundError) throw founderRefundError;
+            }
+          }
+        }
+
+        if (order.kind === "store" && order.plan_code !== "loja_fundador") {
           if (paid) {
             const { data: storePlan, error: storeLookupError } = await admin.from("store_plans")
               .select("id,status").eq("order_id", order.id).maybeSingle();

@@ -1748,7 +1748,7 @@ input:focus,select:focus,textarea:focus{outline:2px solid #f6bd7d;outline-offset
         if(billBtn){
           const card=billBtn.closest(".founder-admin-item");
           const billingType=card?.querySelector("[data-founder-billing-type]")?.value||"PIX";
-          const cpfCnpj=(card?.querySelector("[data-founder-cpf]")?.value||"").replace(/\\D/g,"");
+          const cpfCnpj=(card?.querySelector("[data-founder-cpf]")?.value||"").replace(/\D/g,"");
           if(billingType!=="CREDIT_CARD"&&![11,14].includes(cpfCnpj.length)){status("adminStatus","Informe o CPF ou CNPJ do parceiro para gerar cobrança por PIX ou boleto.","err");card?.querySelector("[data-founder-cpf]")?.focus();return;}
           billBtn.disabled=true;const original=billBtn.textContent;billBtn.textContent="Gerando cobrança…";
           try{

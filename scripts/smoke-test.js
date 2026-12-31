@@ -154,7 +154,7 @@ check("Geração de cobrança recorrente suporta PIX, boleto e cartão sem envia
   admin.includes('["PIX", "BOLETO", "CREDIT_CARD"]') &&
   admin.includes('billingType, value: 39') &&
   admin.includes('notificationDisabled: true') &&
-  admin.includes('Nenhuma cobrança é enviada automaticamente ao parceiro.'));
+  html.includes('Nenhuma cobrança é enviada automaticamente ao parceiro.'));
 check("Histórico de mensalidades é protegido por RLS e restrito ao service_role",
   founderBillingMigration.includes("alter table public.founder_partner_payments enable row level security") &&
   founderBillingMigration.includes("revoke all on table public.founder_partner_payments from public, anon, authenticated") &&

@@ -119,6 +119,18 @@ check("Painel do proprietário tem área dedicada e atalhos para as seções ope
   hasId("ownerDashboard") && hasId("ownerDashboardTitle") &&
   html.includes('href="#adminTotals"') && html.includes('href="#adminOrders"') &&
   html.includes("Proteção da conta") && html.includes('profile?.papel==="admin"'));
+check("Painel administrativo possui navegação profissional por módulos e busca global", 
+  html.includes('class="admin-command-center"') &&
+  hasId("adminGlobalSearch") && hasId("adminGlobalSearchBtn") &&
+  html.includes('href="#adminSupportInbox"') &&
+  html.includes('href="#adminSettings"') &&
+  html.includes("function runAdminGlobalSearch()"));
+check("Aprovação de parceiros usa delegação robusta, impede duplo clique e confirma resposta do servidor",
+  html.includes('adminPanelRoot.addEventListener("click",async event=>') &&
+  html.includes('#adminPartners [data-partner-review]') &&
+  html.includes('btn.dataset.busy==="true"') &&
+  html.includes('if(!data?.success)throw new Error') &&
+  !html.includes('$("adminPartners").onclick=async(ev)=>'));
 check("Painel administrativo separado e protegido por papel admin",
   hasId("adminPanel") && hasId("adminOpen") &&
   html.includes('profile?.papel==="admin"') &&

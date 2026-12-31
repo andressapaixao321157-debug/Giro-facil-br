@@ -70,6 +70,12 @@ Deno.serve(async (req) => {
             .eq("order_id", checkoutOrder.id).eq("status", "awaiting_payment");
           if (storeCancelError) throw storeCancelError;
         }
+        if (checkoutOrder.kind === "store" && checkoutOrder.plan_code === "loja_fundador" && ["CHECKOUT_CANCELED", "CHECKOUT_EXPIRED"].includes(payload.event)) {
+          const { error: founderCheckoutCancelError } = await admin.from("partner_accounts").update({
+            billing_status: "cancelado", asaas_subscription_id: null, billing_payment_url: null,
+          }).eq("user_id", checkoutOrder.user_id);
+          if (founderCheckoutCancelError) throw founderCheckoutCancelError;
+        }
 
         if (payload.event === "CHECKOUT_PAID") {
           if (checkoutOrder.kind === "single" && checkoutOrder.listing_id) {
@@ -145,8 +151,9 @@ Deno.serve(async (req) => {
       if (storeOrder) {
         const { data: founderOrder } = await admin.from("payment_orders").select("user_id,plan_code").eq("id", storeOrder.id).maybeSingle();
         if (founderOrder?.plan_code === "loja_fundador") {
-          const { error: partnerCancelError } = await admin.from("partner_accounts").update({ billing_status: "cancelado" })
-            .eq("user_id", founderOrder.user_id);
+          const { error: partnerCancelError } = await admin.from("partner_accounts").update({
+            billing_status: "cancelado", asaas_subscription_id: null, billing_payment_url: null,
+          }).eq("user_id", founderOrder.user_id);
           if (partnerCancelError) throw partnerCancelError;
         }
         const { error: storeDeactivateError } = await admin.from("store_plans").update({ status: "cancelled" })
@@ -238,7 +245,7 @@ Deno.serve(async (req) => {
             amount: Number(payment.value || order.amount || 39),
             billing_type: payment.billingType || order.billing_type,
             status: paymentStatus, due_date: payment.dueDate || null,
-            paid_at: paidAt, invoice_url: payment.invoiceUrl || payment.bankSlipUrl || null,
+            paid_at: paid ? paidAt : (existingFounderPayment?.paid_at || null), invoice_url: payment.invoiceUrl || payment.bankSlipUrl || null,
             updated_at: now.toISOString(),
           };
           if (!existingFounderPayment) {
@@ -284,7 +291,7 @@ Deno.serve(async (req) => {
             const { error: partnerPaidError } = await admin.from("partner_accounts").update({
               billing_status: "em_dia", billing_last_paid_at: paidAt,
               billing_next_due_date: nextDue,
-              billing_payment_url: payment.invoiceUrl || payment.bankSlipUrl || null,
+              ...(payment.invoiceUrl || payment.bankSlipUrl ? { billing_payment_url: payment.invoiceUrl || payment.bankSlipUrl } : {}),
               asaas_subscription_id: payment.subscription || order.asaas_subscription_id || null,
             }).eq("user_id", order.user_id);
             if (partnerPaidError) throw partnerPaidError;

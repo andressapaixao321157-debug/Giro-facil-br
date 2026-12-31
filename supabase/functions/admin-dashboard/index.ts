@@ -115,7 +115,7 @@ Deno.serve(async (req) => {
       if (authUserError) throw authUserError;
       const payerEmail = authUserData.user?.email;
       if (!payerEmail) return reply({ error: "O parceiro precisa ter um e-mail válido na conta para gerar a cobrança." }, 400);
-      if (billingType !== "CREDIT_CARD" && ![11, 14].includes(cpfCnpj.length) && !profileData?.asaas_customer_id) {
+      if (![11, 14].includes(cpfCnpj.length) && !profileData?.asaas_customer_id) {
         return reply({ error: "Informe o CPF ou CNPJ do parceiro para cadastrar o pagador no Asaas. O documento será enviado ao Asaas e não será salvo no Giro Fácil." }, 400);
       }
 
@@ -164,31 +164,40 @@ Deno.serve(async (req) => {
           body: JSON.stringify({ events: [...new Set([...(currentWebhook.events || []), ...requiredEvents])] }),
         });
         if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos de assinatura e pagamento. A cobrança não foi criada.");
+        if (customerId) {
+          const check = await fetch(`${apiUrl}/customers/${encodeURIComponent(customerId)}`, { headers: asaasHeaders });
+          if (check.status === 404) customerId = null;
+          else if (!check.ok) {
+            const detail = await check.json().catch(() => ({}));
+            throw new Error(detail.errors?.[0]?.description || detail.message || "Não foi possível validar o cadastro do pagador no Asaas.");
+          }
+        }
+        if (!customerId && ![11,14].includes(cpfCnpj.length)) throw new Error("O ID de cliente salvo não existe neste ambiente Asaas. Informe o CPF/CNPJ para cadastrar o pagador novamente.");
+        if (!customerId) {
+          const customerResponse = await fetch(`${apiUrl}/customers`, {
+            method: "POST", headers: asaasHeaders,
+            body: JSON.stringify({
+              name: String(profileData?.nome || application.contact_name || application.business_name).trim(),
+              cpfCnpj, email: payerEmail, mobilePhone: application.phone || profileData?.telefone || undefined,
+              externalReference: application.user_id, notificationDisabled: true,
+            }),
+          });
+          const customer = await customerResponse.json().catch(() => ({}));
+          if (!customerResponse.ok || !customer.id) throw new Error(customer.errors?.[0]?.description || customer.message || "O Asaas não conseguiu cadastrar o pagador.");
+          customerId = customer.id;
+          const { error: saveCustomerError } = await admin.from("perfis").update({ asaas_customer_id: customerId }).eq("id", application.user_id);
+          if (saveCustomerError) throw saveCustomerError;
+        } else {
+          const customerUpdate = await fetch(`${apiUrl}/customers/${encodeURIComponent(customerId)}`, {
+            method: "PUT", headers: asaasHeaders, body: JSON.stringify({ notificationDisabled: true }),
+          });
+          if (!customerUpdate.ok) {
+            const detail = await customerUpdate.json().catch(() => ({}));
+            throw new Error(detail.errors?.[0]?.description || detail.message || "Não foi possível desativar avisos automáticos do Asaas para este pagador.");
+          }
+        }
+
         if (billingType !== "CREDIT_CARD") {
-          if (customerId) {
-            const check = await fetch(`${apiUrl}/customers/${encodeURIComponent(customerId)}`, { headers: asaasHeaders });
-            if (check.status === 404) customerId = null;
-            else if (!check.ok) {
-              const detail = await check.json().catch(() => ({}));
-              throw new Error(detail.errors?.[0]?.description || detail.message || "Não foi possível validar o cadastro do pagador no Asaas.");
-            }
-          }
-          if (!customerId && ![11,14].includes(cpfCnpj.length)) throw new Error("O ID de cliente salvo não existe neste ambiente Asaas. Informe o CPF/CNPJ para cadastrar o pagador novamente.");
-          if (!customerId) {
-            const customerResponse = await fetch(`${apiUrl}/customers`, {
-              method: "POST", headers: asaasHeaders,
-              body: JSON.stringify({
-                name: String(profileData?.nome || application.contact_name || application.business_name).trim(),
-                cpfCnpj, email: payerEmail, mobilePhone: application.phone || profileData?.telefone || undefined,
-                externalReference: application.user_id, notificationDisabled: true,
-              }),
-            });
-            const customer = await customerResponse.json().catch(() => ({}));
-            if (!customerResponse.ok || !customer.id) throw new Error(customer.errors?.[0]?.description || customer.message || "O Asaas não conseguiu cadastrar o pagador.");
-            customerId = customer.id;
-            const { error: saveCustomerError } = await admin.from("perfis").update({ asaas_customer_id: customerId }).eq("id", application.user_id);
-            if (saveCustomerError) throw saveCustomerError;
-          }
           const subscriptionResponse = await fetch(`${apiUrl}/subscriptions`, {
             method: "POST", headers: asaasHeaders,
             body: JSON.stringify({
@@ -210,6 +219,7 @@ Deno.serve(async (req) => {
           const checkoutResponse = await fetch(`${apiUrl}/checkouts`, {
             method: "POST", headers: asaasHeaders,
             body: JSON.stringify({
+              customer: customerId,
               billingTypes: ["CREDIT_CARD"], chargeTypes: ["RECURRENT"], minutesToExpire: 60,
               externalReference: order.id,
               callback: { successUrl: "https://girofacilbr.com.br/?pagamento=retorno", cancelUrl: "https://girofacilbr.com.br/?pagamento=cancelado", expiredUrl: "https://girofacilbr.com.br/?pagamento=expirado" },

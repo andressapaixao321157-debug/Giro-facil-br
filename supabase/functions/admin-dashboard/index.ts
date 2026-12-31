@@ -133,24 +133,23 @@ Deno.serve(async (req) => {
         throw new Error("Não foi possível preparar o controle da mensalidade.");
       }
 
-      const webhookUrl = `${url}/functions/v1/asaas-webhook`;
-      const webhookListResponse = await fetch(`${apiUrl}/webhooks`, { headers: asaasHeaders });
-      if (!webhookListResponse.ok) throw new Error("Não foi possível consultar o webhook do Asaas. A cobrança não foi criada.");
-      const webhookList = await webhookListResponse.json().catch(() => ({}));
-      const currentWebhook = (webhookList.data || []).find((item: any) => item.url === webhookUrl);
-      if (!currentWebhook?.id) throw new Error("Webhook do Asaas não encontrado. Configure o webhook antes de criar a cobrança.");
-      const requiredEvents = ["CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED","SUBSCRIPTION_CREATED","SUBSCRIPTION_UPDATED","SUBSCRIPTION_INACTIVATED","SUBSCRIPTION_DELETED","PAYMENT_CREATED","PAYMENT_CONFIRMED","PAYMENT_RECEIVED","PAYMENT_OVERDUE","PAYMENT_REFUNDED","PAYMENT_PARTIALLY_REFUNDED"];
-      const webhookUpdate = await fetch(`${apiUrl}/webhooks/${currentWebhook.id}`, {
-        method: "PUT", headers: asaasHeaders,
-        body: JSON.stringify({ events: [...new Set([...(currentWebhook.events || []), ...requiredEvents])] }),
-      });
-      if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos de assinatura e pagamento. A cobrança não foi criada.");
-
       let customerId = profileData?.asaas_customer_id || null;
       let subscriptionId: string | null = null;
       let paymentUrl: string | null = null;
       let nextDueDate = new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10);
       try {
+        const webhookUrl = `${url}/functions/v1/asaas-webhook`;
+        const webhookListResponse = await fetch(`${apiUrl}/webhooks`, { headers: asaasHeaders });
+        if (!webhookListResponse.ok) throw new Error("Não foi possível consultar o webhook do Asaas. A cobrança não foi criada.");
+        const webhookList = await webhookListResponse.json().catch(() => ({}));
+        const currentWebhook = (webhookList.data || []).find((item: any) => item.url === webhookUrl);
+        if (!currentWebhook?.id) throw new Error("Webhook do Asaas não encontrado. Configure o webhook antes de criar a cobrança.");
+        const requiredEvents = ["CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED","SUBSCRIPTION_CREATED","SUBSCRIPTION_UPDATED","SUBSCRIPTION_INACTIVATED","SUBSCRIPTION_DELETED","PAYMENT_CREATED","PAYMENT_CONFIRMED","PAYMENT_RECEIVED","PAYMENT_OVERDUE","PAYMENT_REFUNDED","PAYMENT_PARTIALLY_REFUNDED"];
+        const webhookUpdate = await fetch(`${apiUrl}/webhooks/${currentWebhook.id}`, {
+          method: "PUT", headers: asaasHeaders,
+          body: JSON.stringify({ events: [...new Set([...(currentWebhook.events || []), ...requiredEvents])] }),
+        });
+        if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos de assinatura e pagamento. A cobrança não foi criada.");
         if (billingType !== "CREDIT_CARD") {
           if (customerId) {
             const check = await fetch(`${apiUrl}/customers/${encodeURIComponent(customerId)}`, { headers: asaasHeaders });

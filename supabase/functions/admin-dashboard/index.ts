@@ -86,7 +86,7 @@ Deno.serve(async (req) => {
     if (body?.action === "create_founder_billing") {
       const applicationId = String(body.applicationId ?? "");
       const billingType = String(body.billingType ?? "").toUpperCase();
-      const cpfCnpj = String(body.cpfCnpj ?? "").replace(/\\D/g, "");
+      const cpfCnpj = String(body.cpfCnpj ?? "").replace(/\D/g, "");
       if (!uuid(applicationId)) return reply({ error: "Solicitação de parceiro inválida." }, 400);
       if (!["PIX", "BOLETO", "CREDIT_CARD"].includes(billingType)) return reply({ error: "Escolha PIX, boleto ou cartão de crédito." }, 400);
       const { data: application, error: applicationError } = await admin.from("partner_applications")
@@ -106,7 +106,7 @@ Deno.serve(async (req) => {
       if (!apiKey) return reply({ error: "Integração Asaas não configurada no servidor." }, 503);
       const apiUrl = apiKey.startsWith("$aact_hmlg_") ? "https://api-sandbox.asaas.com/v3"
         : apiKey.startsWith("$aact_prod_") ? "https://api.asaas.com/v3"
-        : (Deno.env.get("ASAAS_API_URL") || "https://api.asaas.com/v3").replace(/\\/$/, "");
+        : (Deno.env.get("ASAAS_API_URL") || "https://api.asaas.com/v3").replace(/\/$/, "");
       const asaasHeaders = { "Content-Type": "application/json", access_token: apiKey };
       const { data: profileData, error: profileDataError } = await admin.from("perfis")
         .select("nome,telefone,asaas_customer_id").eq("id", application.user_id).maybeSingle();

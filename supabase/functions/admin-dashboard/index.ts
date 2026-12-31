@@ -124,6 +124,27 @@ Deno.serve(async (req) => {
         status: "CREATING", asaas_customer_id: profileData?.asaas_customer_id || null, plan_code: "loja_fundador",
       }).select("id").single();
       if (orderError || !order) throw new Error("Não foi possível registrar a cobrança do parceiro.");
+      const { error: initialPlanError } = await admin.from("store_plans").insert({
+        order_id: order.id, user_id: application.user_id, store_name: application.business_name,
+        plan_code: "loja_fundador", amount: 39, status: "awaiting_payment",
+      });
+      if (initialPlanError) {
+        await admin.from("payment_orders").update({ status: "FAILED" }).eq("id", order.id);
+        throw new Error("Não foi possível preparar o controle da mensalidade.");
+      }
+
+      const webhookUrl = `${url}/functions/v1/asaas-webhook`;
+      const webhookListResponse = await fetch(`${apiUrl}/webhooks`, { headers: asaasHeaders });
+      if (!webhookListResponse.ok) throw new Error("Não foi possível consultar o webhook do Asaas. A cobrança não foi criada.");
+      const webhookList = await webhookListResponse.json().catch(() => ({}));
+      const currentWebhook = (webhookList.data || []).find((item: any) => item.url === webhookUrl);
+      if (!currentWebhook?.id) throw new Error("Webhook do Asaas não encontrado. Configure o webhook antes de criar a cobrança.");
+      const requiredEvents = ["CHECKOUT_PAID","CHECKOUT_CANCELED","CHECKOUT_EXPIRED","SUBSCRIPTION_CREATED","SUBSCRIPTION_UPDATED","SUBSCRIPTION_INACTIVATED","SUBSCRIPTION_DELETED","PAYMENT_CREATED","PAYMENT_CONFIRMED","PAYMENT_RECEIVED","PAYMENT_OVERDUE","PAYMENT_REFUNDED","PAYMENT_PARTIALLY_REFUNDED"];
+      const webhookUpdate = await fetch(`${apiUrl}/webhooks/${currentWebhook.id}`, {
+        method: "PUT", headers: asaasHeaders,
+        body: JSON.stringify({ events: [...new Set([...(currentWebhook.events || []), ...requiredEvents])] }),
+      });
+      if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos de assinatura e pagamento. A cobrança não foi criada.");
 
       let customerId = profileData?.asaas_customer_id || null;
       let subscriptionId: string | null = null;
@@ -139,6 +160,7 @@ Deno.serve(async (req) => {
               throw new Error(detail.errors?.[0]?.description || detail.message || "Não foi possível validar o cadastro do pagador no Asaas.");
             }
           }
+          if (!customerId && ![11,14].includes(cpfCnpj.length)) throw new Error("O ID de cliente salvo não existe neste ambiente Asaas. Informe o CPF/CNPJ para cadastrar o pagador novamente.");
           if (!customerId) {
             const customerResponse = await fetch(`${apiUrl}/customers`, {
               method: "POST", headers: asaasHeaders,
@@ -171,15 +193,7 @@ Deno.serve(async (req) => {
           paymentUrl = firstPayment?.invoiceUrl || firstPayment?.bankSlipUrl || null;
           if (firstPayment?.dueDate) nextDueDate = firstPayment.dueDate;
         } else {
-          const webhookUrl = `${url}/functions/v1/asaas-webhook`;
-          const webhookListResponse = await fetch(`${apiUrl}/webhooks`, { headers: asaasHeaders });
-          if (!webhookListResponse.ok) throw new Error("Não foi possível confirmar o webhook de pagamentos do Asaas.");
-          const webhookList = await webhookListResponse.json().catch(() => ({}));
-          const currentWebhook = (webhookList.data || []).find((item: any) => item.url === webhookUrl);
-          if (!currentWebhook?.id) throw new Error("Webhook do Asaas não encontrado. Configure o webhook antes de criar a cobrança.");
-          const events = [...new Set([...(currentWebhook.events || []), "CHECKOUT_PAID", "CHECKOUT_CANCELED", "CHECKOUT_EXPIRED", "SUBSCRIPTION_CREATED", "SUBSCRIPTION_UPDATED", "SUBSCRIPTION_INACTIVATED", "SUBSCRIPTION_DELETED", "PAYMENT_CONFIRMED", "PAYMENT_RECEIVED", "PAYMENT_OVERDUE", "PAYMENT_REFUNDED", "PAYMENT_PARTIALLY_REFUNDED"])];
-          const webhookUpdate = await fetch(`${apiUrl}/webhooks/${currentWebhook.id}`, { method: "PUT", headers: asaasHeaders, body: JSON.stringify({ events }) });
-          if (!webhookUpdate.ok) throw new Error("O webhook do Asaas não aceitou os eventos da assinatura.");
+          // Os eventos do webhook já foram validados e habilitados antes da criação da cobrança.
           const checkoutResponse = await fetch(`${apiUrl}/checkouts`, {
             method: "POST", headers: asaasHeaders,
             body: JSON.stringify({
@@ -198,11 +212,6 @@ Deno.serve(async (req) => {
           if (checkoutSaveError) throw checkoutSaveError;
         }
 
-        const { error: planError } = await admin.from("store_plans").insert({
-          order_id: order.id, user_id: application.user_id, store_name: application.business_name,
-          plan_code: "loja_fundador", amount: 39, status: "awaiting_payment",
-        });
-        if (planError) throw planError;
         const { error: orderSaveError } = await admin.from("payment_orders").update({
           asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
           payment_url: paymentUrl, status: "AWAITING_PAYMENT", updated_at: new Date().toISOString(),
@@ -220,6 +229,10 @@ Deno.serve(async (req) => {
           message: "Assinatura mensal de R$ 39 criada. A parceria continua aprovada, mas o pagamento só será confirmado após o webhook do Asaas.",
         });
       } catch (billingError) {
+        if (subscriptionId) {
+          try { await fetch(`${apiUrl}/subscriptions/${encodeURIComponent(subscriptionId)}`, { method: "DELETE", headers: asaasHeaders }); } catch (cancelError) { console.error("Could not cancel incomplete founder subscription", cancelError); }
+        }
+        await admin.from("store_plans").update({ status: "cancelled" }).eq("order_id", order.id).eq("status", "awaiting_payment");
         await admin.from("payment_orders").update({
           status: "FAILED", asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
           updated_at: new Date().toISOString(),

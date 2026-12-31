@@ -119,17 +119,31 @@ Deno.serve(async (req) => {
         return reply({ error: "Informe o CPF ou CNPJ do parceiro para cadastrar o pagador no Asaas. O documento será enviado ao Asaas e não será salvo no Giro Fácil." }, 400);
       }
 
+      const previousBillingStatus = partner.billing_status || "nao_cobrado";
+      const { data: claimedPartner, error: claimBillingError } = await admin.from("partner_accounts").update({
+        billing_status: "aguardando_pagamento", billing_type: billingType, billing_payment_url: null,
+      }).eq("user_id", application.user_id).in("billing_status", ["nao_cobrado", "cancelado"])
+        .is("asaas_subscription_id", null).select("user_id").maybeSingle();
+      if (claimBillingError) throw claimBillingError;
+      if (!claimedPartner) return reply({ error: "Outra cobrança está sendo criada ou a situação financeira do parceiro mudou. Atualize o painel antes de tentar novamente." }, 409);
+
       const { data: order, error: orderError } = await admin.from("payment_orders").insert({
         user_id: application.user_id, kind: "store", billing_type: billingType, amount: 39,
         status: "CREATING", asaas_customer_id: profileData?.asaas_customer_id || null, plan_code: "loja_fundador",
       }).select("id").single();
-      if (orderError || !order) throw new Error("Não foi possível registrar a cobrança do parceiro.");
+      if (orderError || !order) {
+        await admin.from("partner_accounts").update({ billing_status: previousBillingStatus, billing_type: null })
+          .eq("user_id", application.user_id).eq("billing_status", "aguardando_pagamento").is("asaas_subscription_id", null);
+        throw new Error("Não foi possível registrar a cobrança do parceiro.");
+      }
       const { error: initialPlanError } = await admin.from("store_plans").insert({
         order_id: order.id, user_id: application.user_id, store_name: application.business_name,
         plan_code: "loja_fundador", amount: 39, status: "awaiting_payment",
       });
       if (initialPlanError) {
         await admin.from("payment_orders").update({ status: "FAILED" }).eq("id", order.id);
+        await admin.from("partner_accounts").update({ billing_status: previousBillingStatus, billing_type: null })
+          .eq("user_id", application.user_id).eq("billing_status", "aguardando_pagamento").is("asaas_subscription_id", null);
         throw new Error("Não foi possível preparar o controle da mensalidade.");
       }
 
@@ -236,6 +250,9 @@ Deno.serve(async (req) => {
           status: "FAILED", asaas_customer_id: customerId, asaas_subscription_id: subscriptionId,
           updated_at: new Date().toISOString(),
         }).eq("id", order.id);
+        await admin.from("partner_accounts").update({
+          billing_status: previousBillingStatus, billing_type: null, billing_payment_url: null, asaas_subscription_id: null,
+        }).eq("user_id", application.user_id).eq("billing_status", "aguardando_pagamento").is("asaas_subscription_id", null);
         throw billingError;
       }
     }
